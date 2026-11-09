@@ -92,8 +92,9 @@ fn discovery_script(tmux_path: &str) -> String {
              case \"$buoy_socket\" in default|dtcc*|dtapp*|buoy-mobile-*) ;; *) continue ;; esac; \
              {tmux_path} -S \"$buoy_path\" list-sessions -F \"$buoy_socket\t{LIST_FORMAT}\" 2>/dev/null || :; \
            done; \
-         fi; {}",
-        buoy_core::remote_state_list_script()
+         fi; {}{}",
+        buoy_core::remote_state_list_script(),
+        buoy_core::maestri_metadata_script()
     )
 }
 
@@ -207,11 +208,20 @@ pub fn discover(transport: Transport, host: &str) -> Result<DiscoveryResult, Str
         &mut sessions,
         buoy_core::parse_remote_state_listing(&output.stdout),
     );
+    merge_maestri_titles(&mut sessions, &buoy_core::parse_maestri_metadata(&output.stdout));
     Ok(DiscoveryResult {
         tmux_path,
         tmux_version: version,
         sessions,
     })
+}
+
+fn merge_maestri_titles(sessions: &mut [DiscoveredSession], labels: &buoy_core::MaestriLabels) {
+    for session in sessions {
+        if session.state == "active" && session.title.is_none() {
+            session.title = buoy_core::maestri_session_title(labels, &session.socket_name, &session.name);
+        }
+    }
 }
 
 pub fn write_remote_record(
@@ -458,6 +468,35 @@ mod tests {
             registry_record("default", "live", RemoteLifecycleState::Active, Some(20)),
         ]);
         assert_eq!(sessions[0].title, None);
+    }
+
+    #[test]
+    fn maestri_titles_are_only_a_fallback_and_preserve_discovery_identity() {
+        let id = "aaaaaaaa111122223333bbbbbbbbbbbb";
+        let name = format!("maestri-{id}");
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "version": 1, "terminals": [{
+                "id": id, "name": "orch", "workspace": "Project", "floor": "Jira"
+            }]
+        })).unwrap();
+        let listing = format!("BUOY_MAESTRI\t{}\n", base64_encode(&bytes));
+        let labels = buoy_core::parse_maestri_metadata(listing.as_bytes());
+        let rows = format!(
+            "default\t{name}\t1\t2\t42\ndtapp3-7\t{name}\t2\t1\t41\ndefault\tordinary\t1\t0\t40\n"
+        );
+        let mut sessions = parse_sessions(rows.as_bytes());
+        let before = sessions.clone();
+        merge_maestri_titles(&mut sessions, &labels);
+        let mut expected = before.clone();
+        expected[0].title = Some("Project / Jira / orch".into());
+        assert_eq!(sessions, expected, "only the matching display title changes");
+        sessions[0].title = Some("My Buoy title".into());
+        merge_maestri_titles(&mut sessions, &labels);
+        assert_eq!(sessions[0].title.as_deref(), Some("My Buoy title"));
+        sessions[0].title = None;
+        sessions[0].state = "closed";
+        merge_maestri_titles(&mut sessions, &labels);
+        assert_eq!(sessions[0].title, None, "closed recovery entries are not relabeled");
     }
 
     #[test]

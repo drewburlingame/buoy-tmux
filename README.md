@@ -135,6 +135,14 @@ server; other attached tmux clients remain connected. Remote discovery uses a no
 query. Desktop uses the host's existing SSH key/agent setup; Mobile can also use the password entered
 in its connection sheet for that discovery and the subsequent attach without storing it.
 
+Maestri sessions on the default tmux server are labeled with their saved
+**workspace / floor / terminal** names when the host has Python 3 and supported
+Maestri workspace metadata. This read-only lookup runs on the tmux host, including
+over SSH, and transfers only presentation metadata—not prompts or account state.
+Existing Buoy titles take precedence. Missing or unreadable metadata falls back
+to the original tmux name, which is also available in the discovery name tooltip.
+Session names, sockets, attached clients, and Maestri files are not changed.
+
 ### Open a local project
 
 Choose **Local shell** in the same dialog. Buoy starts your normal shell inside a local tmux session,
@@ -198,6 +206,9 @@ npm run tauri:dev
 
 Create production bundles with `npm run tauri:build`. Contributors can run the complete validation
 suite with `npm run typecheck`, `npm test`, `npm run tauri:test`, and `npm run test:ui`.
+The optional Maestri metadata collector also has isolated fixtures:
+`python3 -I crates/buoy-core/tests/test_maestri_metadata.py`. Shared metadata
+framing and title lookup tests run with `cargo test -p buoy-core`.
 Validate the mobile app with `npm run mobile:check` and `npm run mobile:test`; use
 `npm run mobile:ios:dev` or `npm run mobile:android:dev` for a configured device toolchain. See
 [MOBILE.md](MOBILE.md) for the mobile connection model and build details.

@@ -258,6 +258,42 @@ describe('Tauri UI: new session dialog', () => {
     finish();
   });
 
+  it('shows Maestri names as text and imports the original tmux identity', async () => {
+    const { check, finish } = createChecks();
+    const rawName = 'maestri-aaaaaaaa111122223333bbbbbbbbbbbb';
+    const title = 'Project / Jira / <img onerror="bad"> orch';
+    await loadFixture(baseSessions(), {}, {
+      discovery: {
+        tmuxPath: '/usr/bin/tmux', tmuxVersion: [3, 7],
+        sessions: [{ socketName: 'default', name: rawName, title,
+          windows: 1, attached: 1, created: 42 }],
+      },
+      createSessionResult: { id: 'maestri-import', session: rawName, mode: 'control',
+        tmuxPath: '/usr/bin/tmux', tmuxVersion: [3, 7], socketName: 'default' },
+    });
+    await openDialog();
+    await js(`document.getElementById('f-host').value = 'dev@example.test'`);
+    await $('#f-import-mode').click();
+    await $('#f-discover').click();
+    await browser.waitUntil(async () => js(
+      `document.querySelectorAll('#tmux-discovery .discovered-session').length === 1`));
+    const display = await js(`(() => {
+      const name = document.querySelector('#tmux-discovery .session-name');
+      return { text: name.textContent, tooltip: name.title, children: name.children.length };
+    })()`);
+    check(display.text === title && display.tooltip === rawName && display.children === 0,
+      `Maestri label is literal text with its real identity in a tooltip (got ${JSON.stringify(display)})`);
+    await js(`document.querySelector('#tmux-discovery .discovered-session').click()`);
+    check(await js(`document.getElementById('f-title').value`) === title,
+      'friendly title is the default import title');
+    await submitCreate();
+    await browser.waitUntil(async () => (await newSessionCalls()).length === 1);
+    const sent = (await newSessionCalls())[0]?.[1]?.meta;
+    check(sent?.session === rawName && sent?.socketName === 'default' && sent?.title === title,
+      `import retains the Maestri tmux name/socket while using the friendly title (got ${JSON.stringify(sent)})`);
+    finish();
+  });
+
   it('imports a closed shared session with its remote recovery recipe', async () => {
     const { check, finish } = createChecks();
     const recoveryTabs = [

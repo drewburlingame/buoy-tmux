@@ -1,0 +1,154 @@
+"""Run with python3 -I crates/buoy-core/tests/test_maestri_metadata.py."""
+import base64
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SOURCE = Path(__file__).resolve().parents[1] / "src/maestri_metadata.py"
+SPEC = importlib.util.spec_from_file_location("maestri_metadata", SOURCE)
+collector = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(collector)
+TERMINAL = "AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB"
+NODE = "CCCCCCCC-1111-2222-3333-DDDDDDDDDDDD"
+
+
+def node(name="orch", identity=TERMINAL, node_id=NODE):
+    return {"id": node_id, "content": {"terminal": {"_0": {
+        "id": identity, "name": name, "prompt": "DO_NOT_TRANSMIT_PROMPT",
+    }}}}
+
+
+def document(nodes=None, floors=None):
+    return {"schemaVersion": 2, "type": "workspace", "payload": {
+        "name": "Project", "nodes": [node()] if nodes is None else nodes,
+        "floors": floors or [], "accounts": "DO_NOT_TRANSMIT_ACCOUNT",
+    }}
+
+
+class MetadataTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.home_patch = patch.object(collector.Path, "home", return_value=self.home)
+        self.home_patch.start()
+        self.addCleanup(self.home_patch.stop)
+        self.root = self.home / ".maestri/workspaces"
+        self.root.mkdir(parents=True)
+
+    def write(self, value, index=1):
+        folder = self.root / f"10000000-0000-0000-0000-{index:012d}"
+        folder.mkdir(exist_ok=True)
+        path = folder / "workspace.json"
+        path.write_text(json.dumps(value))
+        return path
+
+    def test_ground_and_named_floors_with_both_identity_aliases(self):
+        floor_id = "11111111-2222-3333-4444-555555555555"
+        self.write(document(floors=[{
+            "name": "Jira", "nodes": [node("worker", floor_id, floor_id)],
+        }]))
+        labels = {item["id"]: item for item in collector.collect()}
+        self.assertEqual(len(labels), 3)
+        self.assertEqual(labels[TERMINAL.replace("-", "").lower()]["floor"], "Ground")
+        self.assertEqual(labels[NODE.replace("-", "").lower()]["name"], "orch")
+        self.assertEqual(labels[floor_id.replace("-", "")]["floor"], "Jira")
+
+    def test_reads_nested_nodes_without_exporting_other_data(self):
+        self.write(document(nodes=[{"children": [node()]}]))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            collector.main()
+        prefix, encoded = output.getvalue().strip().split("\t")
+        self.assertEqual(prefix, "BUOY_MAESTRI")
+        decoded = base64.b64decode(encoded)
+        data = json.loads(decoded)
+        self.assertEqual(len(data["terminals"]), 2)
+        self.assertNotIn(b"DO_NOT_TRANSMIT", decoded)
+        self.assertEqual(set(data["terminals"][0]), {"id", "name", "workspace", "floor"})
+
+    def test_corrupt_file_does_not_hide_a_healthy_workspace(self):
+        path = self.write(document())
+        path.write_text("{broken")
+        self.write(document(), 2)
+        self.assertEqual(len(collector.collect()), 2)
+
+    def test_missing_and_unsupported_metadata_falls_back(self):
+        self.assertEqual(collector.collect(), [])
+        bad = document()
+        bad["schemaVersion"] = 99
+        self.write(bad)
+        self.assertEqual(collector.collect(), [])
+
+    def test_conflicting_ids_are_omitted(self):
+        self.write(document(nodes=[node("one"), node("two")]))
+        self.assertEqual(collector.collect(), [])
+
+    def test_duplicate_names_with_different_ids_remain_distinct(self):
+        other = "11111111-1111-1111-1111-111111111111"
+        self.write(document(nodes=[node(), node("orch", other, other)]))
+        self.assertEqual(len(collector.collect()), 3)
+
+    def test_control_characters_and_hostile_text_are_data(self):
+        self.write(document(nodes=[node(" worker\t\n<img> $(touch x)\u202e ")]))
+        labels = collector.collect()
+        self.assertEqual(labels[0]["name"], "worker <img> $(touch x)")
+        self.assertFalse(any(ord(c) < 32 for c in labels[0]["name"]))
+
+    def test_blank_and_invalid_ids_are_ignored(self):
+        self.write(document(nodes=[node("", "bad", "bad"), node("worker", "bad", "bad")]))
+        self.assertEqual(collector.collect(), [])
+
+    def test_per_file_and_total_input_caps(self):
+        path = self.write(document())
+        self.assertEqual(len(collector.collect()), 2)
+        with patch.object(collector, "FILE_CAP", path.stat().st_size - 1):
+            self.assertEqual(collector.collect(), [])
+        with patch.object(collector, "TOTAL_CAP", path.stat().st_size - 1):
+            self.assertEqual(collector.collect(), [])
+
+    def test_corrupt_files_consume_the_total_read_budget(self):
+        first = self.write(document())
+        first.write_bytes(b"{" * 100)
+        self.write(document(), 2)
+        with patch.object(collector, "TOTAL_CAP", 100):
+            self.assertEqual(collector.collect(), [])
+
+    def test_output_and_record_caps(self):
+        self.write(document(nodes=[
+            node("worker", f"{i:032x}", f"{i:032x}") for i in range(20)
+        ]))
+        with patch.object(collector, "RECORD_CAP", 2):
+            self.assertEqual(len(collector.collect()), 2)
+        with patch.object(collector, "OUTPUT_CAP", 10):
+            self.assertEqual(collector.collect(), [])
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks unavailable")
+    def test_symlinked_workspace_files_are_not_read(self):
+        path = self.write(document())
+        outside = self.home / "outside.json"
+        path.rename(outside)
+        path.symlink_to(outside)
+        self.assertEqual(collector.collect(), [])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFO unavailable")
+    def test_special_workspace_file_never_blocks(self):
+        path = self.write(document())
+        path.unlink()
+        os.mkfifo(path)
+        self.assertEqual(collector.collect(), [])
+
+    def test_unknown_content_and_empty_payload_are_ignored(self):
+        self.write({"schemaVersion": 2, "type": "workspace", "payload": []})
+        self.write({"schemaVersion": 2, "type": "preferences", "payload": {}}, 2)
+        self.assertEqual(collector.collect(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

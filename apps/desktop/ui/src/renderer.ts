@@ -2693,6 +2693,7 @@ discoverButton.addEventListener('click', async () => {
       const name = document.createElement('span');
       name.className = 'session-name';
       name.textContent = session.title || session.name;
+      name.title = session.name;
       const details = document.createElement('span');
       details.className = 'session-meta';
       details.innerHTML = session.state === 'closed'
