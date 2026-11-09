@@ -407,7 +407,15 @@
       <div class="discover-row">
         <button type="button" id="f-discover" class="icon-button discover-button" data-icon="search" aria-label="Find existing tmux sessions"></button>
       </div>
-      <div id="tmux-discovery" role="listbox" aria-label="Existing tmux sessions"></div>
+      <section id="discovery-tools" hidden aria-label="Session selection">
+        <input id="f-session-search" type="search" placeholder="Filter by workspace, floor, terminal, or tmux ID" aria-label="Filter sessions" autocomplete="off" />
+        <div class="discovery-actions">
+          <button id="f-select-all" type="button">Select all</button>
+          <button id="f-clear-selection" type="button">Clear selection</button>
+          <span id="discovery-count" role="status" aria-live="polite"></span>
+        </div>
+      </section>
+      <div id="tmux-discovery" role="listbox" aria-multiselectable="true" aria-label="Existing tmux sessions"></div>
       <label for="f-title">Name <span class="field-help" title="Optional display name. Defaults to the host or imported session name.">ⓘ</span></label><input id="f-title" placeholder="Workspace name" />
       <div id="native-tabs-row" class="toggle-row">
         <button type="button" id="f-control" class="toggle on" role="switch" aria-checked="true">

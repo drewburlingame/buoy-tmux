@@ -130,7 +130,11 @@ Buoy creates and owns an internal tmux session name for the project. You choose 
 there is no tmux session ID to maintain manually.
 
 To use a tmux session that already exists on the host, enter the host and choose **Find existing
-tmux sessions**. Select a result and choose **Import**. Buoy attaches to the host's normal tmux
+tmux sessions**. Filter by display name or tmux ID, select one or more results, and choose
+**Import**. **Select all** selects every result, or just matching results while filtered;
+**Clear selection** clears selections even when hidden by the filter. Multiple imports keep
+their individual display names. Imports run sequentially; if one fails, completed imports stay
+open and only unfinished selections remain for retry. Buoy attaches to the host's normal tmux
 server; other attached tmux clients remain connected. Remote discovery uses a non-interactive SSH
 query. Desktop uses the host's existing SSH key/agent setup; Mobile can also use the password entered
 in its connection sheet for that discovery and the subsequent attach without storing it.
@@ -151,6 +155,12 @@ giving it the same persistent project and native-tab behavior as a remote worksp
 ## Everyday use
 
 - Click a project to open or reconnect it.
+- On Desktop, drag the divider beside the sidebar to change its width; arrow keys adjust the
+  focused divider, and double-click resets it. Width is remembered on this device.
+- Display names separated by ` / ` form collapsible sidebar groups. Each prefix has its own
+  toggle and session count; grouped leaves show the final name. Collapse choices are remembered
+  locally. Collapsing a group does not detach its terminals, and unread notifications roll up
+  to its prefixes. Drag or move sessions within their group without renaming their prefixes.
 - Double-click a project or tab title to rename it.
 - Search the active terminal's loaded scrollback with **Cmd+F** on Mac or **Ctrl+F** elsewhere
   (**Ctrl+Shift+F** also works), or click the search icon on the active tab. Use Enter/Shift+Enter
@@ -178,6 +188,62 @@ and are reattached the next time the project is opened.
 - Windows installers are not yet code-signed.
 - Remote file preview intentionally applies size limits and safe rendering rules; it is not a full
   remote file manager.
+
+## Optional discovery automation (Unix)
+
+The `automation` Cargo feature drives the **real discovery UI**, without
+WebDriver, fixture sessions, or additional dependencies. It also requires
+`BUOY_AUTOMATION=1` when launching the app. Ordinary builds do not register
+automation commands or listen on a socket; feature builds without the runtime
+opt-in also remain inactive. Automation is unavailable in `ui-test` builds.
+
+Build with `cargo build -p buoy --release --features automation` after building
+the frontend, or pass `--features automation` to the desktop Tauri build.
+For a local macOS bundle without the upstream signing certificate:
+
+```bash
+npm run build --workspace @buoy/desktop -- --features automation --bundles app \
+  --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}'
+```
+
+Quit the existing Buoy instance before launching the opt-in build (the normal
+single-instance guard still applies). Launch its executable with the flag:
+
+```bash
+BUOY_AUTOMATION=1 ./target/release/buoy
+```
+
+From another terminal in the checkout:
+
+```bash
+python3 scripts/buoyctl.py inspect
+python3 scripts/buoyctl.py open-import
+python3 scripts/buoyctl.py set-kind local
+python3 scripts/buoyctl.py discover --wait 30
+```
+
+For remote discovery, select `remote` and use `set-host user@host` first.
+`--socket /tmp/buoy-automation-<uid>/<pid>.sock` selects an instance explicitly.
+The private directory must be owned by the user with mode 0700, its socket has
+mode 0600, and the native listener checks peer UID. The CLI enforces the same
+filesystem policy. Clean app exit removes only its own socket; a crash may leave
+a stale per-process socket, in which case select the live one explicitly.
+
+Commands are limited to inspect, open import, select kind, set host, and discover.
+Unknown fields/actions are rejected. There is no arbitrary selector, JavaScript,
+shell, import, terminal-input, close, or kill command. Snapshots include only
+bounded discovery labels/tooltips, progress/error state, host, and workspace count;
+password fields and terminal transcripts are not inspected. Requests and replies
+are bounded and time out rather than waiting indefinitely.
+
+This does not expose TCP, install a service, authenticate new SSH accounts,
+attach to sessions, or repair missing tmux sockets. A valid empty/error result
+is evidence of the actual UI state, not successful live label verification.
+
+Bridge checks: `cargo test -p buoy --features automation --lib automation::tests`,
+`npm test` (including the dependency-free UI dispatcher tests), and
+`python3 -I test/test_buoyctl.py`. Run the broader tmux test suites with an
+isolated `HOME` and `TMUX_TMPDIR`, never against a production server.
 
 ## Build from source
 

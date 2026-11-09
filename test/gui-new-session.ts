@@ -385,6 +385,163 @@ describe('Tauri UI: new session dialog', () => {
     finish();
   });
 
+  it('browses long session lists and preserves selections across filtering', async () => {
+    // Synthetic labels only: do not use real workspace, floor, or terminal names here.
+    const { check, finish } = createChecks();
+    await browser.setWindowSize(1000, 900);
+    await loadFixture(baseSessions(), {}, {
+      discovery: { tmuxPath: '/usr/bin/tmux', sessions: Array.from({ length: 63 }, (_, i) => ({
+        socketName: 'default', name: `maestri-${i}`, windows: 1, attached: 1, created: i,
+        title: `Demo Workspace Alpha / ${i < 3 ? 'Demo Planning' : 'Demo Engineering'} / demo_long_terminal_name_${i}`,
+      })) },
+    });
+    await openDialog();
+    await js(`document.getElementById('f-host').value = 'dev@example.test'`);
+    await $('#f-import-mode').click();
+    await $('#f-discover').click();
+    await browser.waitUntil(async () => js(`document.querySelectorAll('.discovered-session').length === 63`));
+    const layout = await js(`({
+      width: document.getElementById('dialog').getBoundingClientRect().width,
+      height: document.getElementById('tmux-discovery').clientHeight,
+      wraps: getComputedStyle(document.querySelector('.discovered-session .session-name')).whiteSpace,
+      multi: document.getElementById('tmux-discovery').getAttribute('aria-multiselectable'),
+    })`);
+    check(layout.width >= 800 && layout.height >= 300 && layout.wraps === 'normal' && layout.multi === 'true',
+      `large discovery browser wraps names and allows multi-selection (got ${JSON.stringify(layout)})`);
+    await js(`(() => {
+      document.querySelector('.discovered-session').click();
+      const search = document.getElementById('f-session-search');
+      search.value = 'demo planning'; search.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('f-select-all').click();
+    })()`);
+    const filtered = await js(`({
+      visible: Array.from(document.querySelectorAll('.discovered-session')).filter(el => getComputedStyle(el).display !== 'none').length,
+      selected: document.querySelectorAll('.discovered-session[aria-selected="true"]').length,
+      count: document.getElementById('discovery-count').textContent,
+      titleDisabled: document.getElementById('f-title').disabled,
+      action: document.getElementById('f-ok').textContent,
+    })`);
+    check(filtered.visible === 3 && filtered.selected === 3 && filtered.count.includes('3 of 63')
+      && filtered.titleDisabled && filtered.action.includes('Import 3 sessions'),
+    `Select matches chooses only matching sessions and reports totals (got ${JSON.stringify(filtered)})`);
+    await js(`(() => {
+      const search = document.getElementById('f-session-search');
+      search.value = 'maestri-62'; search.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('.discovered-session:not([hidden])').click();
+    })()`);
+    check(await js(`document.querySelectorAll('.discovered-session.selected').length`) === 4,
+      'raw-ID filtering preserves earlier selections');
+    await js(`(() => {
+      const search = document.getElementById('f-session-search');
+      search.value = ''; search.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('f-select-all').click();
+    })()`);
+    check(await js(`document.querySelectorAll('.discovered-session.selected').length`) === 63,
+      'Select all selects all 63 sessions');
+    await screenshotIfRequested(null, 'BUOY_IMPORT_SCREENSHOT');
+    await js(`document.getElementById('f-clear-selection').click()`);
+    check(await js(`document.querySelectorAll('.discovered-session.selected').length`) === 0,
+      'Clear selection clears the complete selection');
+    await browser.setWindowSize(520, 760);
+    check(await js(`document.getElementById('dialog').getBoundingClientRect().width <= innerWidth`),
+      'import dialog fits a narrow viewport');
+    await js(`document.querySelector('.discovered-session').click()`);
+    await $('#f-discover').click();
+    await browser.waitUntil(async () => js(`!document.getElementById('f-discover').disabled`));
+    check(await js(`document.querySelectorAll('.discovered-session.selected').length`) === 0,
+      'refresh clears stale selection');
+    await js(`document.getElementById('f-local').click()`);
+    check(await js(`document.getElementById('discovery-tools').hidden && !document.querySelector('.discovered-session')`),
+      'changing host kind clears discovery controls');
+    check((await newSessionCalls()).length === 0, 'browsing and selection never import sessions');
+    finish();
+  });
+
+  it('imports multiple identities once with individual names and recovery metadata', async () => {
+    const { check, finish } = createChecks();
+    await loadFixture(baseSessions(), {}, {
+      delay: { create_session: 100 },
+      discovery: { tmuxPath: '/custom/tmux', tmuxVersion: [3, 7], sessions: [
+        { socketName: 'default', name: 'work', title: 'Project / Ground / Editor', windows: 1, attached: 1, created: 11 },
+        { socketName: 'other', name: 'work', title: 'Project / Jira / Review', windows: 1, attached: 0, created: 12 },
+        { socketName: 'saved', name: 'closed', title: 'Saved shell', windows: 1, attached: 0, created: 13,
+          state: 'closed', recoveryTabs: [{ window: '@1', title: 'shell', cwd: '/work' }] },
+      ] },
+    });
+    await openDialog();
+    await js(`document.getElementById('f-host').value = 'dev@example.test'`);
+    await $('#f-import-mode').click();
+    await $('#f-discover').click();
+    await browser.waitUntil(async () => js(`document.querySelectorAll('.discovered-session').length === 3`));
+    await js(`(() => {
+      document.querySelector('.discovered-session').click();
+      const title = document.getElementById('f-title'); title.value = 'My editor';
+      title.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('f-select-all').click();
+      document.getElementById('f-ok').click();
+      document.getElementById('form').dispatchEvent(new SubmitEvent('submit', {
+        submitter: document.getElementById('f-ok'), cancelable: true,
+      }));
+    })()`);
+    check(await js(`document.getElementById('f-host').disabled && document.getElementById('f-import-mode').disabled`),
+      'batch locks form changes while imports are running');
+    await browser.waitUntil(async () => js(`!document.getElementById('dialog').open`));
+    const calls = await newSessionCalls();
+    const metas = calls.map(call => call[1]?.meta);
+    check(calls.length === 3 && metas[0]?.title === 'My editor'
+      && metas[1]?.title === 'Project / Jira / Review' && metas[2]?.title === 'Saved shell',
+    `batch keeps individual names and single-selection overrides (got ${JSON.stringify(metas)})`);
+    check(metas[0]?.session === 'work' && metas[1]?.session === 'work'
+      && metas[0]?.socketName === 'default' && metas[1]?.socketName === 'other',
+    'sessions with identical names on different sockets remain distinct');
+    check(metas.every(meta => meta?.tmuxPath === '/custom/tmux' && JSON.stringify(meta?.tmuxVersion) === '[3,7]')
+      && metas[2]?.restorePending === true && Array.isArray(metas[2]?.recoveryTabs),
+    'every import retains discovery and per-session recovery metadata');
+    check(await js(`document.querySelectorAll('#sessions .session').length`) === 5,
+      'all successful imports appear in the sidebar');
+    check(await js(`window.__setLastActive.filter(id => id.startsWith('created-')).length`) === 1,
+      'batch activates only the final imported session');
+    finish();
+  });
+
+  it('retains only unfinished imports after a partial failure and retries without duplicates', async () => {
+    const { check, finish } = createChecks();
+    await loadFixture(baseSessions(), {}, {
+      rejectCreateSessions: { notes: 'fixture import denied' },
+      discovery: { tmuxPath: '/usr/bin/tmux', sessions: ['work', 'notes', 'logs'].map(name => ({
+        socketName: 'default', name, title: `Project / ${name}`, windows: 1, attached: 0, created: 10,
+      })) },
+    });
+    await openDialog();
+    await js(`document.getElementById('f-host').value = 'dev@example.test'`);
+    await $('#f-import-mode').click();
+    await $('#f-discover').click();
+    await browser.waitUntil(async () => js(`document.querySelectorAll('.discovered-session').length === 3`));
+    await $('#f-select-all').click();
+    await submitCreate();
+    await browser.waitUntil(async () => js(`document.getElementById('f-err').textContent.includes('fixture import denied')`));
+    const partial = await js(`({
+      rows: document.querySelectorAll('#sessions .session').length,
+      selected: document.querySelectorAll('.discovered-session.selected').length,
+      message: document.getElementById('f-err').textContent,
+      open: document.getElementById('dialog').open,
+      unlocked: !document.getElementById('f-ok').disabled,
+    })`);
+    check(partial.rows === 3 && partial.selected === 2 && partial.open && partial.unlocked
+      && partial.message.includes('Imported 1 of 3'), `partial success is retryable (got ${JSON.stringify(partial)})`);
+    check((await newSessionCalls()).length === 2, 'batch stops on the first failure');
+    await js(`delete window.__BUOY_UI_TEST__.fixture.backend.rejectCreateSessions.notes`);
+    await submitCreate();
+    await browser.waitUntil(async () => js(`!document.getElementById('dialog').open`));
+    const calls = await newSessionCalls();
+    check(calls.length === 4 && calls.filter(call => call[1]?.meta?.session === 'work').length === 1,
+      'retry imports only unfinished sessions, never repeating a success');
+    check(await js(`document.querySelectorAll('#sessions .session').length`) === 5,
+      'retry preserves prior successes and adds the remaining sessions');
+    check(await js(`window.__errs.length`) === 0, 'partial failures produce no unhandled renderer errors');
+    finish();
+  });
+
   it('keeps a backend creation failure visible and allows retry', async () => {
     const { check, finish } = createChecks();
     await loadFixture(baseSessions(), {}, { reject: { create_session: 'ssh spawn denied' } });

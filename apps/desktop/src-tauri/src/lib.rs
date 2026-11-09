@@ -27,6 +27,8 @@ pub mod host_history;
 pub mod claude_integration;
 pub mod session_recovery;
 pub mod tmux_discovery;
+#[cfg(all(feature = "automation", unix))]
+pub mod automation;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -1405,9 +1407,62 @@ pub fn run() {
         builder.plugin(tauri_plugin_wdio_webdriver::init())
     };
 
+    #[cfg(all(feature = "automation", unix))]
+    let builder = {
+        let enabled = automation::enabled_for(
+            std::env::var("BUOY_AUTOMATION").ok().as_deref(), cfg!(feature = "ui-test"),
+        );
+        let builder = builder.manage(Arc::new(automation::BridgeState::new(enabled)));
+        if enabled {
+            builder.plugin(tauri::plugin::Builder::<_, ()>::new("buoy-automation")
+                .js_init_script("Object.defineProperty(window, '__BUOY_AUTOMATION_ENABLED__', { value: true });")
+                .build())
+        } else {
+            builder
+        }
+    };
+
+    let invoke_handler: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> =
+        Box::new(tauri::generate_handler![
+        get_runtime_capabilities,
+        list_sessions, create_session, session_input, session_resize,
+        session_detach, session_close, session_resume, session_kill, session_rename,
+        discover_tmux_sessions,
+        reorder_sessions, set_session_color, set_last_active, set_last_tab, set_tab_prefs,
+        tab_new, tab_select, tab_close, tab_capture, tab_rename, open_external, ui_log,
+        upload_dropped_files, cancel_file_upload, read_remote_file, save_file, enable_html_scripts, session_retry, session_force_reconnect,
+        open_forwarded_url, get_config, list_tunnels, close_tunnel, force_forward,
+        list_hosts, remember_host, check_open_sessions, set_theme
+    ]);
+    #[cfg(all(feature = "automation", unix))]
+    let invoke_handler = {
+        let automation_handler: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> =
+            Box::new(tauri::generate_handler![
+            automation::automation_ready, automation::automation_reply
+        ]);
+        move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
+            if matches!(invoke.message.command(), "automation_ready" | "automation_reply") {
+                automation_handler(invoke)
+            } else {
+                invoke_handler(invoke)
+            }
+        }
+    };
+
     builder
         .manage(file_upload::UploadState::default())
+        .setup(|app| {
+            #[cfg(all(feature = "automation", unix))]
+            automation::start(app.handle())?;
+            #[cfg(not(all(feature = "automation", unix)))]
+            let _ = app;
+            Ok(())
+        })
         .on_window_event(|window, event| {
+            #[cfg(all(feature = "automation", unix))]
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                window.state::<Arc<automation::BridgeState>>().stop();
+            }
             // The configured main WebviewWindow receives native drops as window events.
             if let Some(payload) = file_drop::handle_window_event(
                 window.label(), event, &window.state::<file_upload::UploadState>(),
@@ -1446,22 +1501,21 @@ pub fn run() {
                 .body(body)
                 .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
         })
-        .invoke_handler(tauri::generate_handler![
-            get_runtime_capabilities,
-            list_sessions, create_session, session_input, session_resize,
-            session_detach, session_close, session_resume, session_kill, session_rename,
-            discover_tmux_sessions,
-            reorder_sessions, set_session_color, set_last_active, set_last_tab, set_tab_prefs,
-            tab_new, tab_select, tab_close, tab_capture, tab_rename, open_external, ui_log,
-            upload_dropped_files, cancel_file_upload, read_remote_file, save_file, enable_html_scripts, session_retry, session_force_reconnect,
-            open_forwarded_url, get_config, list_tunnels, close_tunnel, force_forward,
-            list_hosts, remember_host, check_open_sessions, set_theme
-        ])
+        .invoke_handler(invoke_handler)
         // Tunnels are deliberately NOT killed on exit — they keep forwarding, and the next launch
         // ADOPTS the still-alive ones (reuse across restarts). Dead orphans are cleared on load;
         // explicit close/kill/force is the only teardown.
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            #[cfg(all(feature = "automation", unix))]
+            if matches!(event, tauri::RunEvent::Exit) {
+                // Drop the listener before process exit, not after an AppHandle cycle.
+                automation::shutdown(app);
+            }
+            #[cfg(not(all(feature = "automation", unix)))]
+            let _ = (app, event);
+        });
 }
 
 #[cfg(test)]

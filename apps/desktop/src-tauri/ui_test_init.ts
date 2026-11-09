@@ -39,6 +39,7 @@ interface TestBackend {
   };
   echoInput?: boolean;
   rejectCreateWithoutPassword?: boolean;
+  rejectCreateSessions?: Record<string, string>;
   capabilities?: Record<string, unknown>;
 }
 
@@ -188,6 +189,8 @@ interface Window {
       case 'get_config': return clone(fixture.config);
       case 'create_session': {
         const meta = args.meta ?? {};
+        const sessionError = backend.rejectCreateSessions?.[meta.session ?? ''];
+        if (sessionError) throw new Error(sessionError);
         if (backend.rejectCreateWithoutPassword && !meta.sshPassword) {
           throw new Error('SSH authentication was rejected');
         }

@@ -23,6 +23,7 @@ export const config: WebdriverIO.Config = {
     './test/gui-terminal-search.ts',
     './test/gui-large-paste.ts',
     './test/gui-compact-ui.ts',
+    './test/gui-sidebar.ts',
     './test/gui-theme.ts',
     './test/gui-tunnel-reconnect.ts',
     './test/gui-preview-tabs.ts',

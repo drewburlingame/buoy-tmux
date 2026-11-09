@@ -18,6 +18,8 @@ import {
 import type { TerminalTabContext, TerminalTabSpec } from './terminalTab.js';
 import { isTerminalFindShortcut } from './terminalSearch.js';
 import { trackCommandText } from './terminalInput.js';
+import { buildSidebarTree, installSidebarResize, readSidebarPreferences, reorderSidebarSiblings, saveSidebarPreferences, sidebarPath } from './sidebar.js';
+import type { SidebarNode } from './sidebar.js';
 import { createFileViewerTab } from './fileViewerTab.js';
 import { icon, iconButton, setIcon, hydrateIcons, openPanel, confirmAction, labelControl } from './uiControls.js';
 import type { IconName } from './uiControls.js';
@@ -159,6 +161,9 @@ let historyOpen = false;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 const portPending = new Set<string>();
 const portErrors = new Map<string, string>();
+const sidebarStorage = (() => { try { return window.localStorage; } catch (_) { return undefined; } })();
+let sidebarPreferences = readSidebarPreferences(sidebarStorage);
+const saveSidebar = () => saveSidebarPreferences(sidebarPreferences, sidebarStorage);
 
 function showToast(message: string): void {
   document.querySelector('.toast')?.remove();
@@ -291,6 +296,14 @@ requiredElement<HTMLButtonElement>('mobile-back').onclick = showMobileSessions;
 document.getElementById('mobile-empty-new')?.addEventListener('click', () => {
   requiredElement<HTMLElement>('new').click();
 });
+const sidebarResize = installSidebarResize(
+  requiredElement('sidebar'), () => sidebarPreferences, saveSidebar,
+  () => runtimeCapabilities.platform !== 'mobile',
+  () => {
+    if (_resizeTimer) clearTimeout(_resizeTimer);
+    _resizeTimer = setTimeout(applyResize, 120);
+  },
+);
 const mobileKeyValues: Record<string, string> = {
   '\\u001b': '\x1b',
   '\\u0003': '\x03',
@@ -1169,7 +1182,89 @@ async function runPortAction(id: string, remote: number, action: 'same' | 'open'
   }
 }
 
+function groupSidebar(rows: Map<string, HTMLElement>): void {
+  const tree = buildSidebarTree([...views.values()].filter(v => !v.meta.archived).map(v => ({
+    id: v.meta.id, title: v.meta.title || v.meta.session || v.meta.kind || 'Session',
+  })));
+  let groupIndex = 0;
+  const append = (nodes: SidebarNode[], parent: HTMLElement) => {
+    for (const node of nodes) {
+      if (node.kind === 'session') {
+        const row = rows.get(node.id);
+        if (!row) continue;
+        const view = views.get(node.id)!;
+        if (!view.renaming) requiredDescendant<HTMLElement>(row, '.name').textContent = node.label;
+        parent.append(row);
+        continue;
+      }
+      const group = document.createElement('li');
+      group.className = 'session-group';
+      group.dataset.groupKey = node.key;
+      const containsActive = !!activeId && node.ids.includes(activeId);
+      const hasUnread = node.ids.some(id => sessionHasUnreadNotification(views.get(id)!));
+      group.classList.toggle('contains-active', containsActive);
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'session-group-toggle';
+      toggle.dataset.groupKey = node.key;
+      const expanded = !sidebarPreferences.collapsed.has(node.key);
+      toggle.setAttribute('aria-expanded', String(expanded));
+      const children = document.createElement('ul');
+      children.className = 'session-children';
+      children.id = `sidebar-group-${++groupIndex}`;
+      children.hidden = !expanded;
+      toggle.setAttribute('aria-controls', children.id);
+      const chevron = document.createElement('span');
+      chevron.className = 'group-chevron';
+      chevron.setAttribute('aria-hidden', 'true');
+      chevron.textContent = '›';
+      const label = document.createElement('span');
+      label.className = 'group-label';
+      label.textContent = node.label;
+      const count = document.createElement('span');
+      count.className = 'group-count';
+      count.textContent = String(node.ids.length);
+      labelControl(toggle, `${node.path.join(' / ')} · ${node.ids.length} sessions`
+        + (containsActive ? ' · Contains active session' : '') + (hasUnread ? ' · Unread notification' : ''));
+      toggle.append(chevron, label, count);
+      if (hasUnread) {
+        const unread = document.createElement('span');
+        unread.className = 'notification-dot';
+        unread.setAttribute('aria-label', 'Unread notification in group');
+        toggle.append(unread);
+      }
+      toggle.onclick = () => {
+        if (expanded) sidebarPreferences.collapsed.add(node.key);
+        else sidebarPreferences.collapsed.delete(node.key);
+        saveSidebar();
+        toggle.focus();
+        renderSidebar();
+      };
+      toggle.onkeydown = event => {
+        if (event.key === 'ArrowRight') {
+          event.preventDefault();
+          if (!expanded) toggle.click();
+          else children.querySelector<HTMLElement>('.session-group-toggle, .session .name')?.focus();
+        } else if (event.key === 'ArrowLeft') {
+          event.preventDefault();
+          if (expanded) toggle.click();
+          else parent.closest('.session-group')?.querySelector<HTMLElement>(':scope > .session-group-toggle')?.focus();
+        }
+      };
+      group.append(toggle, children);
+      parent.append(group);
+      append(node.children, children);
+    }
+  };
+  sessionsEl.replaceChildren();
+  append(tree, sessionsEl);
+}
+
 function renderSidebar() {
+  const scrollTop = sessionsEl.scrollTop;
+  const focusedGroup = document.activeElement instanceof HTMLElement
+    && document.activeElement.classList.contains('session-group-toggle')
+    ? document.activeElement.dataset.groupKey : undefined;
   sessionsEl.innerHTML = '';
   historyEl.innerHTML = '';
   const activeViews = [...views].filter(([, view]) => !view.meta.archived);
@@ -1184,7 +1279,7 @@ function renderSidebar() {
     const state = v.meta.detached ? 'detached' : v.state;
     const detail = `${v.meta.host || 'Local'} · ${state}${v.tmuxVersion ? ' · tmux ' + v.tmuxVersion.join('.') : ''}`;
     li.innerHTML = `<span class="status-dots"><button type="button" class="icon-button connection" title="${escapeHtml(detail + ' · Connection details')}" aria-label="${escapeHtml(detail + ' · Connection details')}"><span class="dot ${v.meta.detached ? 'closed' : v.state}"></span></button></span>
-      <span class="body"><span class="name-row"><span class="name" role="button" tabindex="0" title="${escapeHtml(detail + ' · Double-click to rename')}">${escapeHtml(v.meta.title || v.meta.session || v.meta.kind)}</span>
+      <span class="body"><span class="name-row"><span class="name" role="button" tabindex="0" title="${escapeHtml((v.meta.title || v.meta.session) + ' · ' + detail + ' · Double-click to rename')}">${escapeHtml(v.meta.title || v.meta.session || v.meta.kind)}</span>
       ${sessionHasUnreadNotification(v) ? '<span class="notification-dot" aria-label="Unread notification"></span>' : ''}
       <span class="controls">${quickReconnectVisible(v) ? control('refresh', 'Reconnect', 'session-reconnect') : ''}${control('more', 'Workspace actions', 'workspace-menu')}</span></span>
       <span class="sub">${escapeHtml(detail)}</span>${renderTunnels(id, v)}</span>`;
@@ -1223,8 +1318,11 @@ function renderSidebar() {
       void mount(id, true);
     };
     li.oncontextmenu = e => { e.preventDefault(); openColorMenu(e, v.color, c => setProjectColor(id, c)); };
-    wireSidebarDnD(li, id);
     sessionsEl.appendChild(li);
+  }
+  if (runtimeCapabilities.platform !== 'mobile') {
+    groupSidebar(new Map([...sessionsEl.querySelectorAll<HTMLElement>('.session')].map(row => [row.dataset.id!, row])));
+    for (const row of sessionsEl.querySelectorAll<HTMLElement>('.session')) wireSidebarDnD(row, row.dataset.id!);
   }
   for (const [id, view] of archivedViews) renderHistorySession(id, view);
   if (runtimeCapabilities.platform === 'mobile') {
@@ -1242,6 +1340,11 @@ function renderSidebar() {
     sessionsEl.hidden = false;
     updateShell();
   }
+  if (focusedGroup) {
+    [...sessionsEl.querySelectorAll<HTMLButtonElement>('.session-group-toggle')]
+      .find(button => button.dataset.groupKey === focusedGroup)?.focus({ preventScroll: true });
+  }
+  sessionsEl.scrollTop = scrollTop;
 }
 
 function showWorkspaceActions(id: string): void {
@@ -1259,9 +1362,9 @@ function showWorkspaceActions(id: string): void {
   const detach = add('detach', 'Detach · Keep tmux running', () => detachSession(id), 'act detach');
   detach.disabled = v.meta.mode === 'local';
   add('end', 'End session · Save recovery state', () => closeSession(id), 'act kill danger');
-  const ids = [...views].filter(([, item]) => !item.meta.archived).map(([key]) => key), position = ids.indexOf(id);
-  add('up', 'Move workspace up', () => reorderProjectByIndex(position, position - 1)).disabled = position <= 0;
-  add('down', 'Move workspace down', () => reorderProjectByIndex(position, position + 1)).disabled = position >= ids.length - 1;
+  const ids = sidebarSiblingIds(v), position = ids.indexOf(id);
+  add('up', 'Move workspace up', () => reorderProjectIds(id, ids[position - 1])).disabled = position <= 0;
+  add('down', 'Move workspace down', () => reorderProjectIds(id, ids[position + 1])).disabled = position >= ids.length - 1;
   if (v.meta.host) add('ports', 'SSH tunnels', () => { v.portsExpanded = true; renderSidebar(); });
   panel.content.append(grid);
   appendPalette(panel.content, v.color, color => setProjectColor(id, color));
@@ -1517,20 +1620,30 @@ function clearDragStyles(d: DragState): void {
   for (const item of d.items) item.style.transform = '';
 }
 
-function wireSidebarDnD(li: HTMLElement, _id: string): void {
-  if (runtimeCapabilities.platform === 'mobile') return;
-  wirePointerDrag(li, sessionsEl, '.session', 'y', (from, to) => reorderProjectByIndex(from, to));
+function sidebarSiblingIds(view: View): string[] {
+  const prefix = (v: View) => JSON.stringify(sidebarPath(v.meta.title || v.meta.session).slice(0, -1));
+  return [...views].filter(([, item]) => !item.meta.archived && prefix(item) === prefix(view)).map(([id]) => id);
 }
 
-// Move the project at `from` to index `to`, rebuild the views Map in the new order, persist.
-// Index-based (not "before/after target id") because that's what the pointer drag knows: the
-// landing slot, which may be one past the last row — an id-relative form can't name that position.
-function reorderProjectByIndex(from: number, to: number): void {
-  const ids = [...views].filter(([, view]) => !view.meta.archived).map(([id]) => id);
-  if (from < 0 || from >= ids.length || to < 0 || to >= ids.length) return;   // list changed mid-drag
-  const [moved] = ids.splice(from, 1);
-  if (!moved) return;
-  ids.splice(to, 0, moved);
+function reorderProjectIds(fromId: string, toId: string | undefined): void {
+  if (!toId) return;
+  const sessions = [...views].filter(([, view]) => !view.meta.archived)
+    .map(([id, view]) => ({ id, title: view.meta.title || view.meta.session }));
+  applyProjectOrder(reorderSidebarSiblings(sessions, fromId, toId));
+}
+
+function wireSidebarDnD(li: HTMLElement, _id: string): void {
+  if (runtimeCapabilities.platform === 'mobile') return;
+  const parent = li.parentElement!;
+  wirePointerDrag(li, parent, ':scope > .session', 'y', (from, to) => {
+    const siblings = [...parent.querySelectorAll<HTMLElement>(':scope > .session')].map(row => row.dataset.id!);
+    const fromId = siblings[from];
+    if (fromId) reorderProjectIds(fromId, siblings[to]);
+  });
+}
+
+// Rebuild persisted order from stable IDs; nested DOM positions are not global list indexes.
+function applyProjectOrder(ids: string[]): void {
   const reordered = new Map<string, View>();
   for (const id of ids) { const v = views.get(id); if (v) reordered.set(id, v); }
   for (const [id, view] of views) if (view.meta.archived) reordered.set(id, view);
@@ -2541,19 +2654,79 @@ const sessionForm = requiredElement<HTMLFormElement>('form');
 const discoverButton = requiredElement<HTMLButtonElement>('f-discover');
 const discoveryEl = requiredElement<HTMLElement>('tmux-discovery');
 const createButton = requiredElement<HTMLButtonElement>('f-ok');
+const discoveryTools = requiredElement<HTMLElement>('discovery-tools');
+const sessionSearch = requiredElement<HTMLInputElement>('f-session-search');
+const selectAllButton = requiredElement<HTMLButtonElement>('f-select-all');
+const clearSelectionButton = requiredElement<HTMLButtonElement>('f-clear-selection');
+const discoveryCount = requiredElement<HTMLElement>('discovery-count');
 let importMode = false;
 function setImportMode(value: boolean): void {
   importMode = value;
+  dialog.classList.toggle('import-dialog', value);
   requiredElement('f-create-mode').setAttribute('aria-pressed', String(!value));
   requiredElement('f-import-mode').setAttribute('aria-pressed', String(value));
   requiredElement('dialog-title').textContent = value ? 'Import session' : 'New workspace';
   requiredDescendant<HTMLElement>(dialog, '.discover-row').hidden = !value;
   resetDiscovery();
 }
-let selectedDiscovered: DiscoveredTmuxSession | null = null;
+const selectedDiscovered = new Map<string, DiscoveredTmuxSession>();
+const discoveryTitles = new Map<string, string>();
+let discoveredSessions: DiscoveredTmuxSession[] = [];
 let discoveredTmuxPath: string | undefined;
 let discoveredTmuxVersion: number[] | undefined;
 let discoveryGeneration = 0;
+let submittingSession = false;
+
+function discoveryKey(session: DiscoveredTmuxSession): string {
+  return JSON.stringify([session.socketName, session.name]);
+}
+
+function matchingDiscovered(): DiscoveredTmuxSession[] {
+  const query = sessionSearch.value.trim().toLowerCase();
+  return discoveredSessions.filter(session =>
+    `${session.title || ''} ${session.name} ${session.socketName}`.toLowerCase().includes(query));
+}
+
+function updateDiscoverySelection(): void {
+  const matches = new Set(matchingDiscovered().map(discoveryKey));
+  discoveryEl.querySelectorAll<HTMLButtonElement>('.discovered-session').forEach(option => {
+    const key = option.dataset.sessionKey!;
+    option.hidden = !matches.has(key);
+    option.classList.toggle('selected', selectedDiscovered.has(key));
+    option.setAttribute('aria-selected', String(selectedDiscovered.has(key)));
+  });
+  const count = selectedDiscovered.size;
+  discoveryCount.textContent = `${matches.size} of ${discoveredSessions.length} sessions · ${count} selected`;
+  selectAllButton.textContent = sessionSearch.value.trim() ? 'Select matches' : 'Select all';
+  selectAllButton.disabled = !matches.size || [...matches].every(key => selectedDiscovered.has(key));
+  clearSelectionButton.disabled = !count;
+  titleInput.disabled = importMode && count !== 1;
+  titleInput.placeholder = count > 1 ? 'Each session keeps its own name' : 'Workspace name';
+  if (importMode) {
+    const only = count === 1 ? [...selectedDiscovered.values()][0] : undefined;
+    titleInput.value = only ? discoveryTitles.get(discoveryKey(only)) ?? only.title ?? only.name : '';
+    const label = count > 1 ? `Import ${count} sessions` : count === 1 ? 'Import session' : 'Select a session to import';
+    setIcon(createButton, 'download', label);
+    const caption = document.createElement('span');
+    caption.textContent = count ? `Import ${count === 1 ? 'session' : count + ' sessions'}` : 'Import';
+    createButton.append(caption);
+  }
+}
+
+sessionSearch.addEventListener('input', updateDiscoverySelection);
+// Enter in a search field filters; it must not implicitly submit and attach selected sessions.
+sessionSearch.addEventListener('keydown', event => { if (event.key === 'Enter') event.preventDefault(); });
+selectAllButton.onclick = () => {
+  for (const session of matchingDiscovered()) selectedDiscovered.set(discoveryKey(session), session);
+  updateDiscoverySelection();
+};
+clearSelectionButton.onclick = () => { selectedDiscovered.clear(); updateDiscoverySelection(); };
+titleInput.addEventListener('input', () => {
+  if (importMode && selectedDiscovered.size === 1) {
+    discoveryTitles.set([...selectedDiscovered.keys()][0]!, titleInput.value);
+  }
+});
+dialog.addEventListener('cancel', event => { if (submittingSession) event.preventDefault(); });
 
 // Native mode is a toggle; default ON. Click flips it.
 function setNative(on: boolean): void { fControl.classList.toggle('on', on); fControl.setAttribute('aria-checked', on ? 'true' : 'false'); }
@@ -2571,7 +2744,11 @@ const updateFields = () => {
 
 function resetDiscovery(): void {
   discoveryGeneration++;
-  selectedDiscovered = null;
+  selectedDiscovered.clear();
+  discoveryTitles.clear();
+  discoveredSessions = [];
+  discoveryTools.hidden = true;
+  sessionSearch.value = '';
   discoveredTmuxPath = undefined;
   discoveredTmuxVersion = undefined;
   discoveryEl.className = '';
@@ -2579,6 +2756,9 @@ function resetDiscovery(): void {
   discoverButton.disabled = false;
   setIcon(discoverButton, 'search', 'Find existing tmux sessions');
   setIcon(createButton, importMode ? 'download' : 'next', importMode ? 'Import session' : 'Create workspace');
+  titleInput.disabled = false;
+  titleInput.placeholder = 'Workspace name';
+  if (importMode) updateDiscoverySelection();
 }
 
 fKind.onchange = () => { updateFields(); resetDiscovery(); };
@@ -2605,6 +2785,7 @@ dialog.querySelectorAll<HTMLButtonElement>('button[value="cancel"]').forEach(but
   button.type = 'button'; button.onclick = () => dialog.close('cancel');
 });
 dialog.addEventListener('click', event => {
+  if (submittingSession) return;
   if (event.target !== dialog) return;
   const r = dialog.getBoundingClientRect();
   if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) dialog.close('cancel');
@@ -2660,8 +2841,8 @@ discoverButton.addEventListener('click', async () => {
     return;
   }
   errorEl.textContent = '';
-  const generation = ++discoveryGeneration;
-  selectedDiscovered = null;
+  resetDiscovery();
+  const generation = discoveryGeneration;
   discoveryEl.className = '';
   discoveryEl.innerHTML = '';
   discoverButton.disabled = true;
@@ -2685,11 +2866,18 @@ discoverButton.addEventListener('click', async () => {
         : 'No tmux sessions found.';
       return;
     }
+    discoveredSessions = importable;
+    discoveryTools.hidden = false;
     for (const session of importable) {
       const option = document.createElement('button');
       option.type = 'button';
       option.className = 'discovered-session';
       option.setAttribute('role', 'option');
+      option.dataset.sessionKey = discoveryKey(session);
+      option.setAttribute('aria-selected', 'false');
+      const mark = document.createElement('span');
+      mark.className = 'selection-mark';
+      mark.setAttribute('aria-hidden', 'true');
       const name = document.createElement('span');
       name.className = 'session-name';
       name.textContent = session.title || session.name;
@@ -2702,20 +2890,17 @@ discoverButton.addEventListener('click', async () => {
       details.title = session.state === 'closed'
         ? `${session.windows} saved windows · restore when imported`
         : `${session.windows} windows · ${session.attached} attached clients`;
-      option.append(name, details);
+      option.append(mark, name, details);
       option.onclick = () => {
-        for (const node of discoveryEl.querySelectorAll('.discovered-session')) {
-          node.classList.remove('selected');
-          node.setAttribute('aria-selected', 'false');
-        }
-        option.classList.add('selected');
-        option.setAttribute('aria-selected', 'true');
-        selectedDiscovered = session;
-        if (!titleInput.value.trim()) titleInput.value = session.title || session.name;
-        setIcon(createButton, 'download', 'Import session');
+        if (submittingSession) return;
+        const key = discoveryKey(session);
+        if (selectedDiscovered.has(key)) selectedDiscovered.delete(key);
+        else selectedDiscovered.set(key, session);
+        updateDiscoverySelection();
       };
       discoveryEl.appendChild(option);
     }
+    updateDiscoverySelection();
   } catch (err) {
     if (generation !== discoveryGeneration) return;
     errorEl.textContent = 'Could not discover tmux sessions: ' + (errorMessage(err) || 'unknown error');
@@ -2731,7 +2916,7 @@ sessionForm.addEventListener('submit', async (event) => {
   // form method=dialog closes automatically; only act on OK
   const ok = e.submitter instanceof HTMLButtonElement && e.submitter.value === 'ok';
   if (!ok) return;
-  if (createButton.disabled) { e.preventDefault(); return; }
+  if (submittingSession || createButton.disabled) { e.preventDefault(); return; }
   const kind = fKind.value === 'local' ? 'local' : 'remote';
   const host = fHost.value.trim();
   if (kind === 'remote' && !host) {   // guard: remote needs a host
@@ -2739,82 +2924,105 @@ sessionForm.addEventListener('submit', async (event) => {
     errorEl.textContent = 'Enter a host (user@host).';
     return;
   }
-  if (importMode && !selectedDiscovered) {
+  if (importMode && !selectedDiscovered.size) {
     e.preventDefault(); errorEl.textContent = 'Find and select a session to import.'; return;
   }
   // A submit event does not await an async listener. Prevent the method=dialog default close now,
   // then close explicitly only after Rust confirms creation; failures remain visible and retryable.
   e.preventDefault();
   errorEl.textContent = '';
-  const meta: CreateSessionMeta = {
+  const baseMeta: CreateSessionMeta = {
     kind,
     // ssh is the only REMOTE transport; a local session's tmux is exec'd directly (no ssh).
     transport: kind === 'local' ? 'local' : 'ssh',
     mode: runtimeCapabilities.nativeTabs && fControl.classList.contains('on') ? 'control' : 'plain',
-    title: titleInput.value.trim() || selectedDiscovered?.name || (kind === 'local' ? 'local' : host),
+    title: titleInput.value.trim() || (kind === 'local' ? 'local' : host),
     // The hidden Host input can retain a previous remote value after switching Type. Never persist
     // that stale value onto a local session or the sidebar will mislabel it as remote.
     host: kind === 'local' ? '' : host,
     // NOTE: no session name from the user — main.js generates & owns it.
   };
-  if (selectedDiscovered) {
-    meta.session = selectedDiscovered.name;
-    meta.socketName = selectedDiscovered.socketName;
-    if (selectedDiscovered.created) meta.tmuxCreatedAt = selectedDiscovered.created;
-    if (selectedDiscovered.state === 'closed') {
-      meta.recoveryTabs = selectedDiscovered.recoveryTabs || [];
-      meta.restorePending = true;
-    }
-    if (discoveredTmuxPath) meta.tmuxPath = discoveredTmuxPath;
-    if (discoveredTmuxVersion) meta.tmuxVersion = discoveredTmuxVersion;
-  }
   if (runtimeCapabilities.platform === 'mobile' && fSshPassword.value) {
-    meta.sshPassword = fSshPassword.value;
+    baseMeta.sshPassword = fSshPassword.value;
   }
-  let res;
-  createButton.disabled = true;
+  const batch: Array<DiscoveredTmuxSession | undefined> = importMode ? [...selectedDiscovered.values()] : [undefined];
+  // Capture single-session edits even when a caller changed the input without emitting `input`.
+  if (batch.length === 1 && batch[0]) discoveryTitles.set(discoveryKey(batch[0]), titleInput.value);
+  const controls = Array.from(sessionForm.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>(
+    'input, button, select')).map(control => ({ control, disabled: control.disabled }));
+  submittingSession = true;
+  for (const { control } of controls) control.disabled = true;
+  sessionForm.setAttribute('aria-busy', 'true');
+  let lastCreatedId: string | undefined;
+  let completed = 0;
   try {
-    res = await api.createSession(meta);
+    for (const selected of batch) {
+      const meta: CreateSessionMeta = { ...baseMeta };
+      if (selected) {
+        meta.title = discoveryTitles.get(discoveryKey(selected))?.trim() || selected.title || selected.name;
+        meta.session = selected.name;
+        meta.socketName = selected.socketName;
+        if (selected.created) meta.tmuxCreatedAt = selected.created;
+        if (selected.state === 'closed') {
+          meta.recoveryTabs = selected.recoveryTabs || [];
+          meta.restorePending = true;
+        }
+        if (discoveredTmuxPath) meta.tmuxPath = discoveredTmuxPath;
+        if (discoveredTmuxVersion) meta.tmuxVersion = discoveredTmuxVersion;
+        discoveryCount.textContent = `Importing ${completed + 1} of ${batch.length}…`;
+      }
+      const res = await api.createSession(meta);
+      // Do not spread CreateSessionMeta: one-shot credentials must never enter persisted UI state.
+      const viewMeta: SessionMeta = {
+        id: res.id,
+        session: res.session,
+        host: meta.host,
+        kind: meta.kind,
+        transport: meta.transport,
+        mode: res.mode || meta.mode,
+        title: meta.title,
+      };
+      const tmuxPath = res.tmuxPath || meta.tmuxPath;
+      const tmuxVersion = res.tmuxVersion || meta.tmuxVersion;
+      const socketName = res.socketName || meta.socketName;
+      const tmuxCreatedAt = res.tmuxCreatedAt || meta.tmuxCreatedAt;
+      if (tmuxPath) viewMeta.tmuxPath = tmuxPath;
+      if (tmuxVersion) viewMeta.tmuxVersion = tmuxVersion;
+      if (socketName) viewMeta.socketName = socketName;
+      if (tmuxCreatedAt) viewMeta.tmuxCreatedAt = tmuxCreatedAt;
+      const v = makeView(viewMeta);
+      v.started = true;         // createSession already ran; mount() must not start it again
+      if (res.ready) {
+        v.state = 'connected';
+        v.inputReady = true;
+      }
+      lastCreatedId = res.id;
+      completed++;
+      if (selected) {
+        const key = discoveryKey(selected);
+        selectedDiscovered.delete(key);
+        discoveryTitles.delete(key);
+        discoveredSessions = discoveredSessions.filter(session => discoveryKey(session) !== key);
+        discoveryEl.querySelectorAll<HTMLElement>('.discovered-session').forEach(option => {
+          if (option.dataset.sessionKey === key) option.remove();
+        });
+      }
+      renderSidebar();
+    }
+    dialog.close('ok');
+    fSshPassword.value = '';
+    if (lastCreatedId) void mount(lastCreatedId);
   } catch (err) {
     const message = errorMessage(err) || 'unknown error';
-    errorEl.textContent = 'Could not create session: ' + message;
-    return;
+    errorEl.textContent = importMode
+      ? `Imported ${completed} of ${batch.length}. ${selectedDiscovered.size} remain selected. Could not import session: ${message}`
+      : 'Could not create session: ' + message;
   } finally {
-    createButton.disabled = false;
+    submittingSession = false;
+    sessionForm.removeAttribute('aria-busy');
+    for (const { control, disabled } of controls) control.disabled = disabled;
+    if (importMode) updateDiscoverySelection();
   }
-  const { id, session } = res;
-  // Keep one-shot credentials out of the long-lived renderer session model. In particular, do not
-  // spread `meta` here: CreateSessionMeta intentionally contains fields that SessionMeta must never
-  // retain or later persist.
-  const viewMeta: SessionMeta = {
-    id,
-    session,
-    host: meta.host,
-    kind: meta.kind,
-    transport: meta.transport,
-    mode: meta.mode,
-    title: meta.title,
-  };
-  if (meta.tmuxPath) viewMeta.tmuxPath = meta.tmuxPath;
-  if (meta.tmuxVersion) viewMeta.tmuxVersion = meta.tmuxVersion;
-  if (meta.tmuxCreatedAt) viewMeta.tmuxCreatedAt = meta.tmuxCreatedAt;
-  // Adopt what the backend ACTUALLY used. A local session is downgraded control -> plain on tmux
-  // < 3.2, and all the way to mode 'local' (a bare pty, no tabs) when tmux isn't installed; the view
-  // must know that or it would wait for %window events that never arrive.
-  if (res.mode) viewMeta.mode = res.mode;
-  if (res.tmuxPath) viewMeta.tmuxPath = res.tmuxPath;
-  if (res.tmuxVersion) viewMeta.tmuxVersion = res.tmuxVersion;
-  if (res.socketName) viewMeta.socketName = res.socketName;
-  if (res.tmuxCreatedAt) viewMeta.tmuxCreatedAt = res.tmuxCreatedAt;
-  dialog.close('ok');
-  fSshPassword.value = '';
-  const v = makeView(viewMeta);
-  v.started = true;         // createSession already ran; mount() must not start it again
-  if (res.ready) {
-    v.state = 'connected';
-    v.inputReady = true;
-  }
-  mount(id);
 });
 
 // --- restore persisted sessions on launch (lazy: create views, connect on click) ---
@@ -2846,6 +3054,8 @@ async function init(reset = false): Promise<void> {
     runtimeCapabilities = await api.getCapabilities();
   } catch (_) {}
   document.documentElement.dataset.platform = runtimeCapabilities.platform;
+  sidebarPreferences = readSidebarPreferences(sidebarStorage);
+  sidebarResize.refresh();
   if (!document.documentElement.dataset.mobileView) document.documentElement.dataset.mobileView = 'sessions';
   localKindOption.hidden = !runtimeCapabilities.localShell;
   localKindOption.disabled = !runtimeCapabilities.localShell;
