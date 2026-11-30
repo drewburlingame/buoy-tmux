@@ -132,7 +132,15 @@
       <div class="discover-row" hidden>
         <button id="f-discover" type="button">Find existing tmux sessions</button>
       </div>
-      <div id="tmux-discovery" hidden></div>
+      <section id="discovery-tools" hidden aria-label="Session selection">
+        <input id="f-session-search" type="search" placeholder="Filter sessions" aria-label="Filter sessions" autocomplete="off" />
+        <div class="discovery-actions">
+          <button id="f-select-all" type="button">Select all</button>
+          <button id="f-clear-selection" type="button">Clear selection</button>
+          <span id="discovery-count" role="status" aria-live="polite"></span>
+        </div>
+      </section>
+      <div id="tmux-discovery" role="listbox" aria-multiselectable="true" aria-label="Existing tmux sessions" hidden></div>
 
       <label for="f-title">Display name <span class="opt">Optional</span></label>
       <input id="f-title" placeholder="My Mac" autocomplete="off" />

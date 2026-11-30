@@ -234,11 +234,12 @@ pub async fn discover_tmux_sessions<H: client::Handler>(
              case \"$buoy_socket\" in default|dtcc*|dtapp*|buoy-mobile-*) ;; *) continue ;; esac; \
              {tmux_path} -S \"$buoy_path\" list-sessions -F \"$buoy_socket\t#{{session_name}}\t#{{session_windows}}\t#{{session_attached}}\t#{{session_created}}\" 2>/dev/null || :; \
            done; \
-         fi; {}",
-        buoy_core::remote_state_list_script()
+         fi; {}{}",
+        buoy_core::remote_state_list_script(),
+        buoy_core::maestri_metadata_script()
     );
     // Registry JSON is base64-framed after live tmux rows. buoy-core caps its raw aggregate at
-    // 1 MiB; leave room for base64 expansion and the live rows without allowing unbounded output.
+    // 1 MiB; leave room for base64 expansion, bounded Maestri labels, and the live rows.
     let output = execute(ssh, command, 2 * 1024 * 1024).await?;
     let diagnostic = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if output.status != Some(0) && !(output.status.is_none() && diagnostic.is_empty()) {
@@ -253,11 +254,20 @@ pub async fn discover_tmux_sessions<H: client::Handler>(
         &mut sessions,
         buoy_core::parse_remote_state_listing(&output.stdout),
     );
+    merge_maestri_titles(&mut sessions, &buoy_core::parse_maestri_metadata(&output.stdout));
     Ok(DiscoveryResult {
         tmux_path,
         tmux_version,
         sessions,
     })
+}
+
+fn merge_maestri_titles(sessions: &mut [DiscoveredSession], labels: &buoy_core::MaestriLabels) {
+    for session in sessions {
+        if session.state == "active" && session.title.is_none() {
+            session.title = buoy_core::maestri_session_title(labels, &session.socket_name, &session.name);
+        }
+    }
 }
 
 pub async fn write_remote_record<H: client::Handler>(
@@ -636,5 +646,27 @@ mod tests {
         assert_eq!(sessions[0].state, "closed");
         assert_eq!(sessions[0].title.as_deref(), Some("Closed workspace"));
         assert_eq!(sessions[0].recovery_tabs[0].cwd, "/tmp");
+    }
+
+    #[test]
+    fn mobile_maestri_titles_preserve_identity_and_existing_titles() {
+        let id = "aaaaaaaa111122223333bbbbbbbbbbbb";
+        let name = format!("maestri-{id}");
+        let json = serde_json::to_vec(&serde_json::json!({
+            "version": 1, "terminals": [{
+                "id": id, "name": "orch", "workspace": "Project", "floor": "Jira"
+            }]
+        })).unwrap();
+        let row = format!("BUOY_MAESTRI\t{}\n", STANDARD.encode(json));
+        let labels = buoy_core::parse_maestri_metadata(row.as_bytes());
+        let rows = format!("default\t{name}\t1\t2\t42\ndtapp3-7\t{name}\t2\t1\t41\n");
+        let mut sessions = parse_discovered_sessions(rows.as_bytes());
+        let mut expected = sessions.clone();
+        expected[0].title = Some("Project / Jira / orch".into());
+        merge_maestri_titles(&mut sessions, &labels);
+        assert_eq!(sessions, expected);
+        sessions[0].title = Some("My title".into());
+        merge_maestri_titles(&mut sessions, &labels);
+        assert_eq!(sessions[0].title.as_deref(), Some("My title"));
     }
 }

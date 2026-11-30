@@ -203,6 +203,21 @@ dialog.sheet::backdrop { background: rgba(0, 0, 0, .55); backdrop-filter: blur(3
 .discovered-session .session-name { min-width: 0; overflow: hidden; font: 13px "SFMono-Regular", Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
 .discovered-session .session-meta { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: 11px; }
 .discovered-session .session-meta svg { width: 13px; height: 13px; }
+#discovery-tools { margin-top:12px; }
+#discovery-tools[hidden] { display:none; }
+.discovery-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-top:8px; }
+.discovery-actions button { min-height:40px; padding:6px 10px; color:var(--fg); background:var(--panel-soft);
+  border:1px solid var(--line); border-radius:8px; }
+#discovery-count { width:100%; color:var(--muted); font-size:12px; }
+#dialog #tmux-discovery.on { max-height:40dvh; overflow-y:scroll; }
+#dialog .discovered-session { gap:8px; }
+.discovered-session[hidden] { display:none!important; }
+#dialog .discovered-session .session-name { flex:1; white-space:normal; overflow-wrap:anywhere; }
+#dialog .discovered-session .session-meta { flex:none; }
+.selection-mark { flex:none; width:18px; height:18px; border:1px solid var(--muted); border-radius:4px;
+  text-align:center; font-size:14px; line-height:16px; }
+.selected .selection-mark { color:var(--bg); background:var(--accent); border-color:var(--accent); }
+.selected .selection-mark::after { content:'✓'; }
 .setting-row { display: flex; align-items: center; justify-content: space-between; min-height: 62px; margin-top: 18px; padding: 10px 12px 10px 14px; background: var(--panel-soft); border: 1px solid var(--line); border-radius: 14px; }
 .setting-row.mobile-unsupported { display: none; }
 .setting-row > div { display: flex; flex-direction: column; gap: 2px; }
