@@ -27,6 +27,7 @@ pub mod host_history;
 pub mod claude_integration;
 pub mod session_recovery;
 pub mod tmux_discovery;
+mod maestri_refresh;
 #[cfg(all(feature = "automation", unix))]
 pub mod automation;
 
@@ -1427,7 +1428,7 @@ pub fn run() {
         get_runtime_capabilities,
         list_sessions, create_session, session_input, session_resize,
         session_detach, session_close, session_resume, session_kill, session_rename,
-        discover_tmux_sessions,
+        discover_tmux_sessions, maestri_refresh::refresh_maestri_metadata,
         reorder_sessions, set_session_color, set_last_active, set_last_tab, set_tab_prefs,
         tab_new, tab_select, tab_close, tab_capture, tab_rename, open_external, ui_log,
         upload_dropped_files, cancel_file_upload, read_remote_file, save_file, enable_html_scripts, session_retry, session_force_reconnect,

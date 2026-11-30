@@ -155,6 +155,11 @@ giving it the same persistent project and native-tab behavior as a remote worksp
 ## Everyday use
 
 - Click a project to open or reconnect it.
+- On Desktop, **Refresh Maestri metadata** in the sidebar updates imported Maestri names and
+  groups from the current workspace/floor structure, including sessions already open in Buoy.
+  This explicit action replaces custom display names for matching Maestri sessions. It changes
+  local presentation metadata only: it does not import, reconnect, or send terminal input.
+  Missing metadata leaves existing names intact; unavailable hosts are reported.
 - On Desktop, drag the divider beside the sidebar to change its width; arrow keys adjust the
   focused divider, and double-click resets it. Width is remembered on this device.
 - Display names separated by ` / ` form collapsible sidebar groups. Each prefix has its own

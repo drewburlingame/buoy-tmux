@@ -232,6 +232,59 @@ requiredElement('restore-sidebar').onclick = toggleSidebar;
 requiredElement('show-history').onclick = () => showHistory(!historyOpen);
 requiredElement('history-back').onclick = () => showHistory(false);
 
+const metadataRefreshButton = document.getElementById('refresh-maestri') as HTMLButtonElement | null;
+let metadataRefreshPending = false;
+function updateMetadataRefreshButton(): void {
+  if (!metadataRefreshButton) return;
+  metadataRefreshButton.hidden = runtimeCapabilities.platform === 'mobile';
+  metadataRefreshButton.disabled = metadataRefreshPending;
+  metadataRefreshButton.setAttribute('aria-busy', String(metadataRefreshPending));
+  setIcon(metadataRefreshButton, metadataRefreshPending ? 'loading' : 'refresh', 'Refresh Maestri metadata');
+  metadataRefreshButton.title = 'Replace matching Maestri display names, including custom names, with current workspace / floor / terminal names.';
+  const caption = document.createElement('span');
+  caption.textContent = metadataRefreshPending ? 'Refreshing Maestri…' : 'Refresh Maestri metadata';
+  metadataRefreshButton.append(caption);
+}
+updateMetadataRefreshButton();
+if (metadataRefreshButton) metadataRefreshButton.onclick = async () => {
+  if (metadataRefreshPending || runtimeCapabilities.platform !== 'desktop') return;
+  metadataRefreshPending = true;
+  updateMetadataRefreshButton();
+  const snapshot = new Map([...views].map(([id, view]) => [id, {
+    view, host: view.meta.host, session: view.meta.session, transport: view.meta.transport,
+    socketName: view.meta.socketName, created: view.meta.tmuxCreatedAt, title: view.meta.title,
+    archived: view.meta.archived, detached: view.meta.detached,
+  }]));
+  try {
+    const result = await api.refreshMaestriMetadata();
+    let applied = 0;
+    for (const patch of result.updated) {
+      const old = snapshot.get(patch.id), view = views.get(patch.id);
+      if (!old || !view || view !== old.view || view.renaming || view.meta.host !== old.host
+          || view.meta.session !== old.session || view.meta.transport !== old.transport
+          || view.meta.socketName !== old.socketName || view.meta.tmuxCreatedAt !== old.created
+          || view.meta.title !== old.title || (view.meta.title ?? null) !== patch.previousTitle
+          || view.meta.archived !== old.archived || view.meta.detached !== old.detached) continue;
+      view.meta.title = patch.title;
+      applied++;
+    }
+    // Rebuild navigation only. Do not mount/refit/reconnect a terminal or change activeId.
+    renderSidebar();
+    const eligible = result.updated.length + result.unchanged + result.unmatched + result.skipped;
+    const message = !eligible && !result.failedHosts ? 'No imported Maestri sessions to refresh.'
+      : `Maestri metadata: updated ${applied}, unchanged ${result.unchanged}, unmatched ${result.unmatched}`
+        + `, skipped ${result.skipped + result.updated.length - applied}`
+        + (result.failedHosts ? `; ${result.failedHosts} host lookup(s) unavailable.` : '.');
+    setStatus(message);
+    showToast(message);
+  } catch (error) {
+    setStatus('Could not refresh Maestri metadata: ' + errorMessage(error));
+  } finally {
+    metadataRefreshPending = false;
+    updateMetadataRefreshButton();
+  }
+};
+
 const themeButton = requiredElement<HTMLButtonElement>('show-theme');
 const themeChoices: Array<[ThemePreference, IconName, string]> = [
   ['dark', 'moon', 'Dark'], ['light', 'sun', 'Light'], ['system', 'monitor', 'System'],
@@ -3054,6 +3107,7 @@ async function init(reset = false): Promise<void> {
     runtimeCapabilities = await api.getCapabilities();
   } catch (_) {}
   document.documentElement.dataset.platform = runtimeCapabilities.platform;
+  updateMetadataRefreshButton();
   sidebarPreferences = readSidebarPreferences(sidebarStorage);
   sidebarResize.refresh();
   if (!document.documentElement.dataset.mobileView) document.documentElement.dataset.mobileView = 'sessions';
