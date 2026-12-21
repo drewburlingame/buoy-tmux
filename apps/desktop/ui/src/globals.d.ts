@@ -132,6 +132,7 @@ interface RendererFrameBenchmark {
 }
 
 interface Window {
+  readonly __BUOY_AUTOMATION_ENABLED__?: boolean;
   __TAURI__: { core: TauriCore; event: TauriEvents };
   __BUOY_UI_TEST__?: {
     invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;

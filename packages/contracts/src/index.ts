@@ -14,6 +14,14 @@ export interface RuntimeCapabilities {
   sshHostKeyVerification: boolean;
 }
 
+export interface MaestriRefreshResult {
+  updated: Array<{ id: string; previousTitle: string | null; title: string }>;
+  unchanged: number;
+  unmatched: number;
+  skipped: number;
+  failedHosts: number;
+}
+
 export interface SessionMeta {
   id: string;
   host: string;
@@ -162,6 +170,7 @@ export interface TerminalAPI {
   onUploadProgress(callback: (event: UploadProgress) => void): void;
   setTheme(theme: 'dark' | 'light' | null): Promise<void>;
   listSessions(): Promise<SessionMeta[]>;
+  refreshMaestriMetadata(): Promise<MaestriRefreshResult>;
   discoverTmuxSessions(kind: SessionKind, host: string, sshPassword?: string): Promise<TmuxDiscoveryResult>;
   createSession(meta: CreateSessionMeta): Promise<CreateSessionResult>;
   input(id: string, data: string, win?: string | null): Promise<unknown> | void;

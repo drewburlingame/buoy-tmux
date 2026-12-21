@@ -30,6 +30,8 @@ libc = "0.2"
 [features]
 default = ["session-recovery"]
 session-recovery = []
+# Real-UI, local-user-only automation; no WebDriver or fixture dependencies.
+automation = []
 # Build-only UI automation surface. Production binaries do not contain the embedded WebDriver
 # server or the deterministic renderer backend installed by this feature.
 ui-test = ["dep:tauri-plugin-wdio-webdriver"]

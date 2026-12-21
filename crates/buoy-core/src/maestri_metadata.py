@@ -1,0 +1,160 @@
+"""Read presentation metadata only; never modify Maestri or tmux state."""
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import unicodedata
+
+FILE_CAP = 4 * 1024 * 1024
+TOTAL_CAP = 16 * 1024 * 1024
+WORKSPACE_CAP = 128
+NODE_CAP = 10000
+RECORD_CAP = 512
+OUTPUT_CAP = 128 * 1024
+TEXT_CAP = 80
+UUID = re.compile(
+    r"(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})"
+)
+
+
+def uuid(value):
+    if isinstance(value, str) and UUID.fullmatch(value):
+        return value.replace("-", "").lower()
+    return None
+
+
+def clean(value):
+    if not isinstance(value, str):
+        return ""
+    value = "".join(
+        " " if unicodedata.category(c) in ("Cc", "Cf", "Cs") else c
+        for c in value
+    )
+    return " ".join(value.split())[:TEXT_CAP]
+
+
+def read_workspace(path, remaining):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(path), flags)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        limit = min(FILE_CAP, remaining)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+            return None, 0
+        raw = stream.read(limit + 1)
+        after = os.fstat(stream.fileno())
+    if len(raw) > limit or (before.st_size, before.st_mtime_ns) != (
+        after.st_size, after.st_mtime_ns
+    ):
+        return None, len(raw)
+    return raw, len(raw)
+
+
+def collect():
+    root = Path.home() / ".maestri/workspaces"
+    if root.is_symlink() or root.parent.is_symlink() or not root.is_dir():
+        return []
+    folders = []
+    try:
+        with os.scandir(root) as entries:
+            for index, entry in enumerate(entries):
+                if index >= WORKSPACE_CAP:
+                    break
+                if uuid(entry.name) and entry.is_dir(follow_symlinks=False):
+                    folders.append(Path(entry.path))
+    except OSError:
+        return []
+    records = {}
+    ambiguous = set()
+    total = 0
+    visited = 0
+
+    def add(identity, name, workspace, floor):
+        identity = uuid(identity)
+        if not identity or identity in ambiguous or not name:
+            return
+        record = {"id": identity, "name": name, "workspace": workspace, "floor": floor}
+        if identity in records and records[identity] != record:
+            records.pop(identity)
+            ambiguous.add(identity)
+        elif len(records) < RECORD_CAP:
+            records[identity] = record
+
+    for folder in sorted(folders):
+        if total >= TOTAL_CAP:
+            break
+        try:
+            raw, size = read_workspace(folder / "workspace.json", TOTAL_CAP - total)
+        except OSError:
+            continue
+        total += size
+        if total > TOTAL_CAP:
+            break
+        if raw is None:
+            continue
+        try:
+            document = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(document, dict) or document.get("schemaVersion") != 2:
+            continue
+        if document.get("type") != "workspace":
+            continue
+        payload = document.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        workspace = clean(payload.get("name")) or "Maestri"
+        levels = [("Ground", payload.get("nodes", []))]
+        floors = payload.get("floors", [])
+        if isinstance(floors, list):
+            for floor in floors[:NODE_CAP]:
+                if isinstance(floor, dict):
+                    levels.append((clean(floor.get("name")) or "Unnamed floor",
+                                   floor.get("nodes", [])))
+        for floor, nodes in levels:
+            if not isinstance(nodes, list):
+                continue
+            stack = [(node, 0) for node in nodes[:NODE_CAP]]
+            while stack and visited < NODE_CAP:
+                node, depth = stack.pop()
+                visited += 1
+                if depth > 64:
+                    continue
+                if isinstance(node, dict):
+                    content = node.get("content")
+                    variant = content.get("terminal") if isinstance(content, dict) else None
+                    terminal = variant.get("_0") if isinstance(variant, dict) else None
+                    if isinstance(terminal, dict):
+                        name = clean(terminal.get("name"))
+                        add(terminal.get("id"), name, workspace, floor)
+                        add(node.get("id"), name, workspace, floor)
+                    for value in node.values():
+                        if isinstance(value, (dict, list)):
+                            stack.append((value, depth + 1))
+                elif isinstance(node, list):
+                    stack.extend((value, depth + 1) for value in node[:NODE_CAP])
+    result = []
+    length = 32
+    for identity in sorted(records):
+        record = records[identity]
+        length += len(json.dumps(record, ensure_ascii=False).encode("utf-8")) + 1
+        if length > OUTPUT_CAP:
+            break
+        result.append(record)
+    return result
+
+
+def main():
+    records = collect()
+    if records:
+        raw = json.dumps({"version": 1, "terminals": records},
+                         ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(raw) <= OUTPUT_CAP:
+            sys.stdout.write("BUOY_MAESTRI\t" + base64.b64encode(raw).decode("ascii") + "\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -29,6 +29,7 @@ export const terminalAPI: TerminalAPI = {
   setTheme: (theme) => invoke('set_theme', { theme }),
   // session CRUD — the Rust side owns all argv/validation.
   listSessions: () => invoke('list_sessions'),
+  refreshMaestriMetadata: () => invoke('refresh_maestri_metadata'),
   discoverTmuxSessions: (kind, host, sshPassword) => invoke('discover_tmux_sessions', { kind, host, sshPassword }),
   createSession: (meta) => invoke('create_session', { meta }),
   // `win` identifies the xterm instance that produced the bytes. This matters for terminal

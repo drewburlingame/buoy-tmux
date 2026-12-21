@@ -227,6 +227,16 @@ impl SessionStore {
         })
     }
 
+    /// Like update(), but do not report a successful metadata refresh if persistence failed.
+    pub fn try_update<T>(&self, edit: impl FnOnce(&mut Vec<SessionMeta>) -> T) -> Result<T, String> {
+        let _guard = self.io.lock().unwrap();
+        let mut list = self.load_locked();
+        let previous = list.clone();
+        let result = edit(&mut list);
+        if list != previous { self.try_save_locked(&list)?; }
+        Ok(result)
+    }
+
     /// Move one persisted session into or out of History without changing its tmux identity,
     /// cached attach metadata, tab preferences, or ordering. Returns false for an unknown id.
     pub fn set_archived(&self, id: &str, archived: bool, archived_at: Option<u64>) -> bool {
@@ -250,8 +260,12 @@ impl SessionStore {
     }
 
     fn save_locked(&self, sessions: &[SessionMeta]) {
+        let _ = self.try_save_locked(sessions);
+    }
+
+    fn try_save_locked(&self, sessions: &[SessionMeta]) -> Result<(), String> {
         if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            std::fs::create_dir_all(dir).map_err(|_| "Could not create the session data directory.")?;
         }
         let clean: Vec<SessionMeta> = sessions.iter().enumerate().map(|(i, s)| {
             let mut c = s.clone();
@@ -264,12 +278,11 @@ impl SessionStore {
             c.order = i as i64;
             c
         }).collect();
-        if let Ok(json) = serde_json::to_string_pretty(&clean) {
-            let tmp = self.path.with_extension("json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.path);
-            }
-        }
+        let json = serde_json::to_string_pretty(&clean).map_err(|_| "Could not encode session metadata.")?;
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, json).map_err(|_| "Could not write session metadata.")?;
+        std::fs::rename(&tmp, &self.path).map_err(|_| "Could not save session metadata.")?;
+        Ok(())
     }
 }
 

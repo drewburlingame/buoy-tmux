@@ -255,6 +255,54 @@ describe('Tauri UI: mobile application shell', () => {
     checks.finish();
   });
 
+  it('filters and imports multiple sessions in the mobile sheet', async () => {
+    const { check, finish } = createChecks();
+    await browser.setWindowSize(520, 1000);
+    await loadFixture([], {}, {
+      capabilities: {
+        platform: 'mobile', localShell: false, nativeTabs: true, portForwarding: true,
+        backgroundConnection: false, fileDownload: true, sshHostKeyVerification: true,
+      },
+      discovery: { tmuxPath: '/usr/bin/tmux', sessions: ['Editor', 'Review', 'Logs'].map((name, i) => ({
+        socketName: 'default', name: `maestri-${i}`, title: `Project / Jira / ${name}`,
+        windows: 1, attached: 1, created: i + 1,
+      })) },
+      createSessionResult: { ready: true },
+    });
+    await js(`document.getElementById('mobile-back').click()`);
+    check(await $('#sidebar-resize').isDisplayed() === false, 'mobile has no desktop resize divider');
+    const mobileWidth = await js(`({
+      sidebar:document.getElementById('sidebar').getBoundingClientRect().width, viewport:innerWidth,
+    })`);
+    check(Math.abs(mobileWidth.sidebar - (mobileWidth.viewport >= 700 ? 560 : mobileWidth.viewport)) < 1,
+      `mobile navigation keeps its existing phone/tablet width (got ${JSON.stringify(mobileWidth)})`);
+    await $('#new').click();
+    await $('#f-import-mode').click();
+    await $('#f-host').setValue('alice@vpn-host');
+    await $('#f-discover').click();
+    await browser.waitUntil(async () => js(`document.querySelectorAll('.discovered-session').length === 3`));
+    await js(`(() => {
+      const search = document.getElementById('f-session-search');
+      search.value = 'review'; search.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    check(await js(`Array.from(document.querySelectorAll('.discovered-session')).filter(el => getComputedStyle(el).display !== 'none').length`) === 1,
+      'mobile filtering hides nonmatching flex rows');
+    await $('#f-select-all').click();
+    await js(`(() => {
+      const search = document.getElementById('f-session-search');
+      search.value = ''; search.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('f-select-all').click();
+    })()`);
+    check(await js(`document.querySelectorAll('.discovered-session.selected').length`) === 3,
+      'mobile Select all preserves and expands the selection');
+    await $('#f-ok').click();
+    await browser.waitUntil(async () => js(`!document.getElementById('dialog').open`));
+    check(await js(`document.querySelectorAll('#sessions .session').length`) === 3,
+      'mobile batch creates three independently named sidebar sessions');
+    check(await js(`window.__errs.length`) === 0, 'mobile batch has no unhandled errors');
+    finish();
+  });
+
   it('discovers and imports an existing remote tmux session with one-shot credentials', async () => {
     const checks = createChecks();
     await browser.setWindowSize(786, 1704);

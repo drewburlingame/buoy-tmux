@@ -24,6 +24,10 @@ interface CreateResult {
 }
 
 interface TestBackend {
+  maestriRefresh?: {
+    updated: Array<{ id: string; previousTitle: string | null; title: string }>;
+    unchanged: number; unmatched: number; skipped: number; failedHosts: number;
+  };
   uploadReport?: { directory: string; cancelled: boolean; warnings: string[]; items: Array<{ name: string; status: string; detail: string }> };
   files?: Record<string, { data_b64: string; size: number; truncated: boolean }>;
   scriptedPreviewUrl?: string;
@@ -39,6 +43,7 @@ interface TestBackend {
   };
   echoInput?: boolean;
   rejectCreateWithoutPassword?: boolean;
+  rejectCreateSessions?: Record<string, string>;
   capabilities?: Record<string, unknown>;
 }
 
@@ -182,12 +187,24 @@ interface Window {
           backgroundConnection: true, fileDownload: true, sshHostKeyVerification: true,
         });
       case 'list_sessions': return clone(fixture.sessions);
+      case 'refresh_maestri_metadata': {
+        const report = clone(backend.maestriRefresh ?? {
+          updated: [], unchanged: 0, unmatched: 0, skipped: 0, failedHosts: 0,
+        });
+        for (const patch of report.updated) {
+          const saved = fixture.sessions.find(session => session.id === patch.id);
+          if (saved && (saved.title ?? null) === patch.previousTitle) saved.title = patch.title;
+        }
+        return report;
+      }
       case 'discover_tmux_sessions': return clone(backend.discovery ?? {
         tmuxPath: '/usr/bin/tmux', tmuxVersion: [3, 6], sessions: [],
       });
       case 'get_config': return clone(fixture.config);
       case 'create_session': {
         const meta = args.meta ?? {};
+        const sessionError = backend.rejectCreateSessions?.[meta.session ?? ''];
+        if (sessionError) throw new Error(sessionError);
         if (backend.rejectCreateWithoutPassword && !meta.sshPassword) {
           throw new Error('SSH authentication was rejected');
         }
