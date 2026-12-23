@@ -1,0 +1,96 @@
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import {
+  alreadyImported, applySyncReport, mirrorSyncFlags, readServers, rememberServer, serversStorageKey,
+  snapshotRows, summarizeSync, emptyTotals, type RowRef,
+} from '../apps/desktop/ui/src/server-sync.js';
+import type { SessionMeta, SyncReport } from '../apps/desktop/ui/src/types.js';
+
+const memory = (initial?: string) => {
+  const data = new Map<string, string>(initial === undefined ? [] : [[serversStorageKey, initial]]);
+  return { getItem: (k: string) => data.get(k) ?? null, setItem: (k: string, v: string) => { data.set(k, v); }, data };
+};
+const meta = (id: string, over: Partial<SessionMeta> = {}): SessionMeta => ({
+  id, host: 'me@box', session: 's-' + id, transport: 'ssh', mode: 'control', title: 'W / F / ' + id,
+  socketName: 'default', ...over,
+});
+const report = (over: Partial<SyncReport> = {}): SyncReport => ({
+  kind: 'ssh', host: 'me@box', tmuxPath: '/usr/bin/tmux', tmuxVersion: [3, 6], added: [], retitled: [],
+  missing: [], restored: [], orphaned: [], unchanged: 0, skipped: 0, maestriKnown: true, ...over,
+});
+const rowsOf = (...metas: SessionMeta[]) => new Map<string, RowRef>(metas.map(m => [m.id, { meta: m }]));
+
+test('server list: empty, corrupt or throwing storage reads as empty and never throws', () => {
+  assert.deepEqual(readServers(memory()), []);
+  assert.deepEqual(readServers(null), []);
+  assert.deepEqual(readServers(memory('not json')), []);
+  assert.deepEqual(readServers(memory('{"kind":"ssh"}')), []);
+  const boom = { getItem: () => { throw new Error('denied'); }, setItem: () => { throw new Error('denied'); } };
+  assert.deepEqual(readServers(boom), []);
+  assert.deepEqual(rememberServer(boom, { kind: 'ssh', host: 'a@b' }), [{ kind: 'ssh', host: 'a@b' }]);
+});
+
+test('server list: remembers, dedupes by kind+host, normalizes local and drops junk', () => {
+  const store = memory();
+  rememberServer(store, { kind: 'ssh', host: ' me@box ' });
+  rememberServer(store, { kind: 'ssh', host: 'me@box' });
+  rememberServer(store, { kind: 'local', host: 'ignored' });
+  rememberServer(store, { kind: 'local', host: '' });
+  rememberServer(store, { kind: 'ssh', host: '  ' });
+  assert.deepEqual(readServers(store), [{ kind: 'ssh', host: 'me@box' }, { kind: 'local', host: '' }]);
+  assert.deepEqual(readServers(memory('[{"kind":"x","host":"h"},{"kind":"ssh","host":"h"},{"kind":"ssh","host":"h"},7]')),
+    [{ kind: 'ssh', host: 'h' }]);
+});
+
+test('alreadyImported matches socket, name, transport and host', () => {
+  const rows = [meta('1')];
+  const server = { kind: 'ssh' as const, host: 'me@box' };
+  assert.equal(alreadyImported(rows, server, { socketName: 'default', name: 's-1' }), true);
+  assert.equal(alreadyImported(rows, server, { socketName: 'other', name: 's-1' }), false);
+  assert.equal(alreadyImported(rows, server, { socketName: 'default', name: 's-2' }), false);
+  assert.equal(alreadyImported(rows, { kind: 'local', host: '' }, { socketName: 'default', name: 's-1' }), false);
+});
+
+test('applySyncReport retitles, marks missing, restores and orphans', () => {
+  const rows = rowsOf(meta('1'), meta('2', { missing: true }), meta('3'), meta('4'));
+  const snap = snapshotRows(rows);
+  const result = applySyncReport(report({
+    retitled: [{ id: '1', previousTitle: 'W / F / 1', title: 'W / G / 1' }],
+    missing: ['3'], restored: ['2'], orphaned: ['4'],
+  }), rows, snap);
+  assert.deepEqual(result, { renamed: 1, missing: 1, restored: 1, orphaned: 1 });
+  assert.equal(rows.get('1')!.meta.title, 'W / G / 1');
+  assert.equal(rows.get('2')!.meta.missing, undefined);
+  assert.equal(rows.get('3')!.meta.missing, true);
+  assert.equal(rows.get('4')!.meta.maestriOrphan, true);
+});
+
+test('applySyncReport skips a retitle when the row changed or is being renamed', () => {
+  const patch = { id: '1', previousTitle: 'W / F / 1', title: 'W / G / 1' };
+  const renaming = rowsOf(meta('1'));
+  const s1 = snapshotRows(renaming);
+  renaming.get('1')!.renaming = true;
+  assert.equal(applySyncReport(report({ retitled: [patch] }), renaming, s1).renamed, 0);
+  const edited = rowsOf(meta('1'));
+  const s2 = snapshotRows(edited);
+  edited.get('1')!.meta.title = 'My own name';
+  assert.equal(applySyncReport(report({ retitled: [patch] }), edited, s2).renamed, 0);
+  assert.equal(edited.get('1')!.meta.title, 'My own name');
+  const gone = rowsOf(meta('1'));
+  const s3 = snapshotRows(gone);
+  assert.equal(applySyncReport(report({ retitled: [patch] }), new Map(), s3).renamed, 0);
+});
+
+test('mirrorSyncFlags copies cleared flags but never titles', () => {
+  const rows = rowsOf(meta('1', { maestriOrphan: true }), meta('2', { missing: true, title: 'mine' }));
+  mirrorSyncFlags(rows, [meta('1'), meta('2', { missing: true, title: 'other' }), meta('9', { maestriOrphan: true })]);
+  assert.equal(rows.get('1')!.meta.maestriOrphan, undefined);
+  assert.equal(rows.get('2')!.meta.missing, true);
+  assert.equal(rows.get('2')!.meta.title, 'mine');
+});
+
+test('summarizeSync words the totals and only mentions failures when there are some', () => {
+  assert.equal(summarizeSync({ ...emptyTotals(), added: 2, renamed: 1, missing: 3, restored: 4, orphaned: 5 }),
+    'Servers: 2 added, 1 renamed/moved, 3 missing, 4 back, 5 not in Maestri');
+  assert.ok(summarizeSync({ ...emptyTotals(), failed: 1 }).endsWith(', 1 failed'));
+});

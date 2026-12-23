@@ -53,6 +53,7 @@ button:focus-visible, [role=button]:focus-visible { outline:2px solid var(--acce
 .sidebar-metadata-refresh:hover { background:var(--hover); color:var(--fg); }
 .sidebar-metadata-refresh[aria-busy=true] .ui-icon { animation:reconnect-spin 1s linear infinite; }
 html[data-platform=mobile] .sidebar-metadata-refresh { display:none; }
+#refresh-servers { margin-top:2px; }
 #new, #recover { margin:0; padding:0; border:0; background:transparent; color:var(--muted); }
 #new:hover, #recover:hover { background:var(--hover); color:var(--fg); }
 #sessions { padding:0; }
@@ -71,6 +72,10 @@ html[data-platform=mobile] .sidebar-metadata-refresh { display:none; }
 .session .name-row { gap:2px; min-height:29px; }
 .session .name { font-size:12px; }
 .session .sub { display:none; }
+.session .sync-flag { flex:none; font-size:9px; line-height:1; padding:2px 4px; border:1px solid var(--line);
+  border-radius:3px; color:var(--muted); white-space:nowrap; }
+.session .missing-flag { color:var(--danger); border-color:var(--danger); }
+.session.missing .name { opacity:.55; text-decoration:line-through; }
 .session .controls { position:static; transform:none; background:transparent; visibility:visible;
   padding:0; gap:0; margin-left:auto; }
 .session.active .controls { background:transparent; }
@@ -174,6 +179,8 @@ dialog input:hover,dialog select:hover { border-color:var(--muted); }
 .mode-group .icon-button[aria-pressed=true] { color:var(--fg); background:var(--hover); }
 .discover-row { justify-content:flex-end; margin:-4px 0 8px; }
 dialog .discover-button { border:0; background:transparent; padding:0; }
+dialog #f-load-all { padding:0 6px; gap:4px; font-size:11px; color:var(--muted); }
+dialog #f-load-all[hidden] { display:none; }
 #tmux-discovery { border-color:var(--line); padding:4px; font-size:11px; }
 dialog .discovered-session { padding:7px 8px; font-size:12px; }
 dialog .discovered-session:hover { background:var(--hover); }

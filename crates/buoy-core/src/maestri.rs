@@ -125,6 +125,67 @@ mod tests {
         assert!(title.ends_with('…'));
     }
 
+    fn frame_with(records: Vec<serde_json::Value>, complete: bool, ambiguous: Vec<&str>) -> Vec<u8> {
+        let json = serde_json::to_vec(&json!({"version": 1, "terminals": records,
+            "complete": complete, "ambiguous": ambiguous})).unwrap();
+        format!("BUOY_MAESTRI\t{}\n", STANDARD.encode(json)).into_bytes()
+    }
+
+    fn session() -> String {
+        format!("maestri-{ID}")
+    }
+
+    #[test]
+    fn status_not_maestri_for_other_sockets_and_names() {
+        let labels = parse_maestri_metadata(&frame_with(vec![label(ID, "orch")], true, vec![]));
+        for (socket, name) in [("dtapp3-7", session()), ("default", ID.to_string()),
+            ("default", "maestri-not-a-uuid".to_string())] {
+            assert_eq!(maestri_status(&labels, socket, &name), MaestriStatus::NotMaestri);
+        }
+    }
+
+    #[test]
+    fn status_labeled_unlabeled_when_listing_is_complete() {
+        let labels = parse_maestri_metadata(&frame_with(vec![label(ID, "orch")], true, vec![]));
+        assert!(labels.is_authoritative());
+        assert_eq!(maestri_status(&labels, "default", &session()),
+            MaestriStatus::Labeled("Project / Ground / orch".into()));
+        assert_eq!(maestri_status(&labels, "default", "maestri-11111111111111111111111111111111"),
+            MaestriStatus::Unlabeled);
+    }
+
+    #[test]
+    fn status_unknown_without_listing_or_when_truncated() {
+        let none = parse_maestri_metadata(b"");
+        assert!(!none.is_authoritative());
+        assert_eq!(maestri_status(&none, "default", &session()), MaestriStatus::Unknown);
+        let truncated = parse_maestri_metadata(&frame_with(vec![label(ID, "orch")], false, vec![]));
+        assert!(!truncated.is_authoritative());
+        assert_eq!(maestri_status(&truncated, "default", &session()), MaestriStatus::Unknown);
+        // A listing from an older collector has no `complete` field: not authoritative.
+        let old = parse_maestri_metadata(&frame(vec![label(ID, "orch")]));
+        assert_eq!(maestri_status(&old, "default", &session()), MaestriStatus::Unknown);
+        let bad = parse_maestri_metadata(b"BUOY_MAESTRI\tnot base64\n");
+        assert_eq!(maestri_status(&bad, "default", &session()), MaestriStatus::Unknown);
+    }
+
+    #[test]
+    fn status_unknown_for_ambiguous_ids_only() {
+        let other = "cccccccc111122223333dddddddddddd";
+        // Collector-reported ambiguity, and parser-detected conflict, both leave only that id unknown.
+        let labels = parse_maestri_metadata(&frame_with(
+            vec![label(other, "ok")], true, vec!["AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB"]));
+        assert!(labels.is_authoritative());
+        assert_eq!(maestri_status(&labels, "default", &session()), MaestriStatus::Unknown);
+        assert!(matches!(maestri_status(&labels, "default", &format!("maestri-{other}")),
+            MaestriStatus::Labeled(_)));
+        let conflict = parse_maestri_metadata(&frame_with(
+            vec![label(ID, "one"), label(ID, "two")], true, vec![]));
+        assert_eq!(maestri_status(&conflict, "default", &session()), MaestriStatus::Unknown);
+        let invalid = parse_maestri_metadata(&frame_with(vec![label(ID, "bad\nname")], true, vec![]));
+        assert_eq!(maestri_status(&invalid, "default", &session()), MaestriStatus::Unknown);
+    }
+
     #[cfg(unix)]
     #[test]
     fn host_script_returns_only_fixture_metadata_and_never_writes_maestri() {
@@ -212,10 +273,53 @@ mod tests {
 struct Listing {
     version: u32,
     terminals: Vec<TerminalLabel>,
+    /// False (or absent) when the collector hit a cap or skipped input: not authoritative.
+    #[serde(default)]
+    complete: bool,
+    /// Ids the collector dropped because two records disagreed.
+    #[serde(default)]
+    ambiguous: Vec<String>,
 }
 
+/// Parsed listing: labels by uuid, uuids the collector or parser dropped as ambiguous/invalid, and
+/// whether the listing is authoritative (at least one valid listing, none truncated or rejected).
+/// Only an authoritative listing may say a Maestri terminal no longer exists.
 #[derive(Debug, Default)]
-pub struct MaestriLabels(HashMap<String, TerminalLabel>);
+pub struct MaestriLabels(HashMap<String, TerminalLabel>, HashSet<String>, bool);
+
+impl MaestriLabels {
+    pub fn is_authoritative(&self) -> bool {
+        self.2
+    }
+}
+
+/// What the Maestri listing says about one tmux session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaestriStatus {
+    /// Not a default-socket `maestri-<uuid>` session: Maestri has no say.
+    NotMaestri,
+    Labeled(String),
+    /// A complete listing was read and does not contain this terminal.
+    Unlabeled,
+    /// No complete listing, or this id was ambiguous: do not conclude anything.
+    Unknown,
+}
+
+pub fn maestri_status(labels: &MaestriLabels, socket: &str, session: &str) -> MaestriStatus {
+    if socket != "default" {
+        return MaestriStatus::NotMaestri;
+    }
+    let Some(id) = session.strip_prefix("maestri-").and_then(normalize_uuid) else {
+        return MaestriStatus::NotMaestri;
+    };
+    if !labels.2 || labels.1.contains(&id) {
+        return MaestriStatus::Unknown;
+    }
+    match maestri_session_title(labels, socket, session) {
+        Some(title) => MaestriStatus::Labeled(title),
+        None => MaestriStatus::Unlabeled,
+    }
+}
 
 /// Fail-open enhancement: absent metadata/Python or collector errors must not
 /// change the exit status or results of the ordinary tmux discovery script.
@@ -253,26 +357,41 @@ pub fn parse_maestri_metadata(stdout: &[u8]) -> MaestriLabels {
     let mut labels = HashMap::new();
     let mut ambiguous = HashSet::new();
     let mut total = 0;
+    let mut valid = 0;
+    let mut degraded = false;
     for encoded in String::from_utf8_lossy(stdout)
         .lines()
         .filter_map(|line| line.strip_prefix("BUOY_MAESTRI\t"))
         .take(8)
     {
         if encoded.len() > ((LIST_CAP + 2) / 3) * 4 {
+            degraded = true;
             continue;
         }
         let Ok(bytes) = STANDARD.decode(encoded) else {
+            degraded = true;
             continue;
         };
         total += bytes.len();
         if total > LIST_CAP {
+            degraded = true;
             break;
         }
         let Ok(listing) = serde_json::from_slice::<Listing>(&bytes) else {
+            degraded = true;
             continue;
         };
         if listing.version != 1 || listing.terminals.len() > RECORD_CAP {
+            degraded = true;
             continue;
+        }
+        valid += 1;
+        degraded |= !listing.complete || listing.ambiguous.len() > RECORD_CAP;
+        for id in listing.ambiguous.iter().take(RECORD_CAP) {
+            if let Some(id) = normalize_uuid(id) {
+                labels.remove(&id);
+                ambiguous.insert(id);
+            }
         }
         for mut label in listing.terminals {
             let Some(id) = normalize_uuid(&label.id) else {
@@ -282,8 +401,13 @@ pub fn parse_maestri_metadata(stdout: &[u8]) -> MaestriLabels {
             if !valid_field(&label.name)
                 || !valid_field(&label.workspace)
                 || !valid_field(&label.floor)
-                || ambiguous.contains(&id)
             {
+                // A real terminal we cannot title: never report it as missing from Maestri.
+                labels.remove(&id);
+                ambiguous.insert(id);
+                continue;
+            }
+            if ambiguous.contains(&id) {
                 continue;
             }
             if labels.get(&id).is_some_and(|old| old != &label) {
@@ -291,10 +415,12 @@ pub fn parse_maestri_metadata(stdout: &[u8]) -> MaestriLabels {
                 ambiguous.insert(id);
             } else if labels.len() < RECORD_CAP {
                 labels.insert(id, label);
+            } else {
+                degraded = true;
             }
         }
     }
-    MaestriLabels(labels)
+    MaestriLabels(labels, ambiguous, valid > 0 && !degraded)
 }
 
 /// Only default-server Maestri UUIDs are eligible; callers keep existing Buoy

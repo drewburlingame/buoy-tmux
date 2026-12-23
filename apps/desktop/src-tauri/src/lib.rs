@@ -28,6 +28,7 @@ pub mod claude_integration;
 pub mod session_recovery;
 pub mod tmux_discovery;
 mod maestri_refresh;
+mod server_sync;
 #[cfg(all(feature = "automation", unix))]
 pub mod automation;
 
@@ -409,6 +410,17 @@ struct CreateArgs {
     #[serde(default, rename = "restorePending")]
     restore_pending: bool,
     transport: Option<String>,
+    /// An import of a session whose Maestri terminal no longer exists.
+    #[serde(default, rename = "maestriOrphan")]
+    maestri_orphan: bool,
+}
+
+/// A row a sync marked missing must not be attached: `new-session -A` would silently create a
+/// blank session under the old name. A deliberate recreate (restore_pending) is still allowed.
+fn missing_refusal(previous: Option<&SessionMeta>, restore_pending: bool) -> Option<String> {
+    previous.filter(|saved| saved.missing && !restore_pending).map(|_| {
+        "this tmux session no longer exists on the host; refresh servers".to_string()
+    })
 }
 
 #[tauri::command]
@@ -430,6 +442,9 @@ fn create_session_inner(app: AppHandle, state: State<AppState>, meta: CreateArgs
             .map(|d| d.as_millis().to_string()).unwrap_or_else(|_| "session".into())
     });
     let previous_meta = state.store.load().into_iter().find(|s| s.id == id);
+    if let Some(error) = missing_refusal(previous_meta.as_ref(), meta.restore_pending) {
+        return Err(error);
+    }
     // A webview reload (notably Tauri dev's frontend hot reload) calls create_session again while
     // the Rust process and its AppState remain alive. Replacing the HashMap entry without closing
     // its backend leaves the old Supervisor running on its worker Arcs; old and new `-D` tmux
@@ -544,6 +559,8 @@ fn create_session_inner(app: AppHandle, state: State<AppState>, meta: CreateArgs
         },
         restore_pending: meta.restore_pending,
         recovery_windows: recovery_windows.clone(),
+        missing: false,
+        maestri_orphan: meta.maestri_orphan,
     };
 
     // Persist (dedupe by id). Reconnecting an EXISTING session must NOT move it — preserve its
@@ -568,6 +585,7 @@ fn create_session_inner(app: AppHandle, state: State<AppState>, meta: CreateArgs
                 m.restore_pending = existing.restore_pending;
                 m.socket_name = existing.socket_name.clone().or(m.socket_name);
                 m.recovery_windows = existing.recovery_windows.clone();
+                m.maestri_orphan = existing.maestri_orphan || m.maestri_orphan;
                 if m.title.is_none() { m.title = existing.title.clone(); }
             } else {
                 m.order = list.iter().map(|s| s.order).max().map_or(0, |mx| mx + 1);
@@ -1426,7 +1444,7 @@ pub fn run() {
     let invoke_handler: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> =
         Box::new(tauri::generate_handler![
         get_runtime_capabilities,
-        list_sessions, create_session, session_input, session_resize,
+        list_sessions, create_session, server_sync::sync_server, session_input, session_resize,
         session_detach, session_close, session_resume, session_kill, session_rename,
         discover_tmux_sessions, maestri_refresh::refresh_maestri_metadata,
         reorder_sessions, set_session_color, set_last_active, set_last_tab, set_tab_prefs,
@@ -1522,6 +1540,17 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_rows_refuse_attach_but_new_rows_and_recreates_do_not() {
+        let mut row: SessionMeta = serde_json::from_value(json!({
+            "id":"a", "host":"", "session":"s", "transport":"local"})).unwrap();
+        assert_eq!(missing_refusal(None, false), None);
+        assert_eq!(missing_refusal(Some(&row), false), None);
+        row.missing = true;
+        assert!(missing_refusal(Some(&row), false).unwrap().contains("no longer exists"));
+        assert_eq!(missing_refusal(Some(&row), true), None);
+    }
 
     #[cfg(unix)]
     #[test]

@@ -177,7 +177,21 @@ fn merge_remote_records(sessions: &mut Vec<DiscoveredSession>, records: Vec<Remo
     sessions.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.name.cmp(&b.name)));
 }
 
+/// True for exactly the sockets `discovery_script` scans (keep the two in step).
+pub fn is_scanned_socket(name: &str) -> bool {
+    name == "default" || ["dtcc", "dtapp", "buoy-mobile-"].iter().any(|prefix| name.starts_with(prefix))
+}
+
 pub fn discover(transport: Transport, host: &str) -> Result<DiscoveryResult, String> {
+    discover_with_labels(transport, host).map(|(result, _)| result)
+}
+
+/// Like `discover`, also returning the Maestri listing so a sync can tell "not in Maestri" apart
+/// from "listing unavailable".
+pub fn discover_with_labels(
+    transport: Transport,
+    host: &str,
+) -> Result<(DiscoveryResult, buoy_core::MaestriLabels), String> {
     let ProbeResult {
         tmux_path,
         version,
@@ -208,12 +222,16 @@ pub fn discover(transport: Transport, host: &str) -> Result<DiscoveryResult, Str
         &mut sessions,
         buoy_core::parse_remote_state_listing(&output.stdout),
     );
-    merge_maestri_titles(&mut sessions, &buoy_core::parse_maestri_metadata(&output.stdout));
-    Ok(DiscoveryResult {
-        tmux_path,
-        tmux_version: version,
-        sessions,
-    })
+    let labels = buoy_core::parse_maestri_metadata(&output.stdout);
+    merge_maestri_titles(&mut sessions, &labels);
+    Ok((
+        DiscoveryResult {
+            tmux_path,
+            tmux_version: version,
+            sessions,
+        },
+        labels,
+    ))
 }
 
 fn merge_maestri_titles(sessions: &mut [DiscoveredSession], labels: &buoy_core::MaestriLabels) {
@@ -386,6 +404,18 @@ pub fn restore_if_missing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scanned_sockets_match_the_discovery_script_case() {
+        for name in ["default", "dtcc", "dtcc-1", "dtapp3-7", "buoy-mobile-x"] {
+            assert!(is_scanned_socket(name), "{name}");
+        }
+        for name in ["", "defaults", "xdtcc", "buoy-mobile", "other", "Default"] {
+            assert!(!is_scanned_socket(name), "{name}");
+        }
+        let script = discovery_script("tmux");
+        assert!(script.contains("default|dtcc*|dtapp*|buoy-mobile-*"));
+    }
 
     fn registry_record(
         socket: &str,

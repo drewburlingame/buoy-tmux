@@ -48,6 +48,10 @@ export interface SessionMeta {
   /** Snapshot used to reconstruct a closed tmux session. */
   recoveryTabs?: RecoveryTabSnapshot[];
   restorePending?: boolean;
+  /** The tmux session vanished from its host at the last server refresh. Never reconnect it. */
+  missing?: boolean;
+  /** Still in tmux, but its Maestri terminal no longer exists. */
+  maestriOrphan?: boolean;
 }
 
 export interface RecoveryTabSnapshot {
@@ -79,6 +83,7 @@ export interface CreateSessionMeta {
   recoveryTabs?: RecoveryTabSnapshot[];
   restorePending?: boolean;
   tmuxCreatedAt?: number;
+  maestriOrphan?: boolean;
   /** Ephemeral SSH credential for runtimes without an OS ssh-agent. Never persisted in SessionMeta. */
   sshPassword?: string;
 }
@@ -111,6 +116,31 @@ export interface TmuxDiscoveryResult {
   tmuxPath: string;
   tmuxVersion?: number[];
   sessions: DiscoveredTmuxSession[];
+}
+
+export interface SyncAdd {
+  socketName: string;
+  name: string;
+  created: number;
+  windows: number;
+  title: string;
+  maestriOrphan: boolean;
+}
+
+/** Result of reconciling one tmux host with its saved rows (`sync_server`). Ids are row ids. */
+export interface SyncReport {
+  kind: SessionTransport;
+  host: string;
+  tmuxPath: string;
+  tmuxVersion: number[] | null;
+  added: SyncAdd[];
+  retitled: Array<{ id: string; previousTitle: string | null; title: string }>;
+  missing: string[];
+  restored: string[];
+  orphaned: string[];
+  unchanged: number;
+  skipped: number;
+  maestriKnown: boolean;
 }
 
 export interface TunnelInfo {
@@ -171,6 +201,7 @@ export interface TerminalAPI {
   setTheme(theme: 'dark' | 'light' | null): Promise<void>;
   listSessions(): Promise<SessionMeta[]>;
   refreshMaestriMetadata(): Promise<MaestriRefreshResult>;
+  syncServer(kind: SessionTransport, host: string): Promise<SyncReport>;
   discoverTmuxSessions(kind: SessionKind, host: string, sshPassword?: string): Promise<TmuxDiscoveryResult>;
   createSession(meta: CreateSessionMeta): Promise<CreateSessionResult>;
   input(id: string, data: string, win?: string | null): Promise<unknown> | void;

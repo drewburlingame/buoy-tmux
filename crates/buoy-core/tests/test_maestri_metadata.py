@@ -73,6 +73,18 @@ class MetadataTests(unittest.TestCase):
         self.assertNotIn(b"DO_NOT_TRANSMIT", decoded)
         self.assertEqual(set(data["terminals"][0]), {"id", "name", "workspace", "floor"})
 
+    def test_completeness_and_ambiguity_are_reported(self):
+        self.write(document())
+        records, ambiguous, complete = collector.collect_full()
+        self.assertEqual((len(records), ambiguous, complete), (2, [], True))
+        self.write(document(nodes=[node("one"), node("two")]), 2)
+        self.assertIn(TERMINAL.replace("-", "").lower(), collector.collect_full()[1])
+        with patch.object(collector, "RECORD_CAP", 1):
+            self.assertFalse(collector.collect_full()[2])
+        broken = self.write(document(), 3)
+        broken.write_text("{broken")
+        self.assertFalse(collector.collect_full()[2])
+
     def test_corrupt_file_does_not_hide_a_healthy_workspace(self):
         path = self.write(document())
         path.write_text("{broken")

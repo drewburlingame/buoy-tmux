@@ -20,6 +20,10 @@ import { isTerminalFindShortcut } from './terminalSearch.js';
 import { trackCommandText } from './terminalInput.js';
 import { buildSidebarTree, installSidebarResize, readSidebarPreferences, reorderSidebarSiblings, saveSidebarPreferences, sidebarPath } from './sidebar.js';
 import type { SidebarNode } from './sidebar.js';
+import {
+  alreadyImported, applySyncReport, emptyTotals, mirrorSyncFlags, readServers, rememberServer, snapshotRows, summarizeSync,
+} from './server-sync.js';
+import type { RowSnapshot } from './server-sync.js';
 import { createFileViewerTab } from './fileViewerTab.js';
 import { icon, iconButton, setIcon, hydrateIcons, openPanel, confirmAction, labelControl } from './uiControls.js';
 import type { IconName } from './uiControls.js';
@@ -31,6 +35,8 @@ import type {
   RecoveryTabSnapshot,
   SessionMeta,
   SessionState,
+  SyncAdd,
+  SyncReport,
   TerminalDataEvent,
   RuntimeCapabilities,
   TabContent,
@@ -285,6 +291,98 @@ if (metadataRefreshButton) metadataRefreshButton.onclick = async () => {
   }
 };
 
+// --- servers: "Load all" in the import dialog and the sidebar "Refresh servers" action ---
+function localStore(): Storage | null { try { return window.localStorage; } catch { return null; } }
+function addedMeta(report: SyncReport, add: SyncAdd, mode: 'control' | 'plain'): CreateSessionMeta {
+  const meta: CreateSessionMeta = {
+    kind: report.kind === 'local' ? 'local' : 'remote', transport: report.kind, mode,
+    title: add.title || add.name, host: report.host, session: add.name, socketName: add.socketName,
+  };
+  if (add.created) meta.tmuxCreatedAt = add.created;
+  if (add.maestriOrphan) meta.maestriOrphan = true;
+  if (report.tmuxPath) meta.tmuxPath = report.tmuxPath;
+  if (report.tmuxVersion) meta.tmuxVersion = report.tmuxVersion;
+  return meta;
+}
+// Mirror a sync report into the views. The backend already saved titles and flags; the renderer
+// only follows, with the same guards as the Maestri refresh. Does not mount or reconnect anything.
+async function applyServerReport(report: SyncReport, snapshot: Map<string, RowSnapshot>) {
+  const applied = applySyncReport(report, views, snapshot);
+  try { mirrorSyncFlags(views, await api.listSessions()); } catch { /* flags from the report stand */ }
+  renderSidebar();
+  return applied;
+}
+// Import every session the report says is new, one at a time. A failed session is counted and
+// the rest still import.
+async function importAdded(report: SyncReport, mode: 'control' | 'plain', progress?: (done: number, total: number) => void) {
+  const server = { kind: report.kind, host: report.host };
+  const todo = report.added.filter(add => !alreadyImported([...views.values()].map(v => v.meta), server, add));
+  let imported = 0, lastId: string | undefined;
+  const errors: string[] = [];
+  for (const add of todo) {
+    progress?.(imported + errors.length + 1, todo.length);
+    try { lastId = await importSession(addedMeta(report, add, mode)); imported++; }
+    catch (error) { errors.push(errorMessage(error) || 'unknown error'); }
+    renderSidebar();
+  }
+  return { imported, lastId, errors, total: todo.length };
+}
+
+const serversRefreshButton = document.getElementById('refresh-servers') as HTMLButtonElement | null;
+let serversRefreshPending = false;
+function updateServersRefreshButton(): void {
+  if (!serversRefreshButton) return;
+  serversRefreshButton.hidden = runtimeCapabilities.platform === 'mobile';
+  serversRefreshButton.disabled = serversRefreshPending;
+  serversRefreshButton.setAttribute('aria-busy', String(serversRefreshPending));
+  setIcon(serversRefreshButton, serversRefreshPending ? 'loading' : 'refresh', 'Refresh servers');
+  serversRefreshButton.title = 'Re-sync every loaded server: update Maestri names and floors, mark sessions that left tmux as missing, and add new sessions.';
+  const caption = document.createElement('span');
+  caption.textContent = serversRefreshPending ? 'Refreshing servers…' : 'Refresh servers';
+  serversRefreshButton.append(caption);
+}
+updateServersRefreshButton();
+if (serversRefreshButton) serversRefreshButton.onclick = async () => {
+  if (serversRefreshPending || runtimeCapabilities.platform !== 'desktop') return;
+  const servers = readServers(localStore());
+  if (!servers.length) {
+    const message = 'No servers loaded yet. Load a server first from New > Import.';
+    setStatus(message);
+    showToast(message);
+    return;
+  }
+  serversRefreshPending = true;
+  updateServersRefreshButton();
+  const totals = emptyTotals();
+  const problems: string[] = [];
+  try {
+    for (const server of servers) {
+      const label = server.host || 'this Mac';
+      try {
+        setStatus(`Refreshing ${label}…`);
+        const snapshot = snapshotRows(views);
+        const report = await api.syncServer(server.kind, server.host);
+        const applied = await applyServerReport(report, snapshot);
+        totals.renamed += applied.renamed; totals.missing += applied.missing;
+        totals.restored += applied.restored; totals.orphaned += applied.orphaned;
+        const result = await importAdded(report, runtimeCapabilities.nativeTabs ? 'control' : 'plain');
+        totals.added += result.imported; totals.failed += result.errors.length;
+        for (const error of result.errors) problems.push(`${label}: ${error}`);
+      } catch (error) {
+        totals.failed++;
+        problems.push(`${label}: ${errorMessage(error) || 'unknown error'}`);
+      }
+    }
+    renderSidebar();
+    const message = summarizeSync(totals) + (problems.length ? ` (${problems[0]})` : '');
+    setStatus(message);
+    showToast(message);
+  } finally {
+    serversRefreshPending = false;
+    updateServersRefreshButton();
+  }
+};
+
 const themeButton = requiredElement<HTMLButtonElement>('show-theme');
 const themeChoices: Array<[ThemePreference, IconName, string]> = [
   ['dark', 'moon', 'Dark'], ['light', 'sun', 'Light'], ['system', 'monitor', 'System'],
@@ -400,7 +498,7 @@ function reconnectBusy(id: string): boolean {
   return reconnectPending.has(id) || !!v?.manualReconnect || !!v?.connectionAttempt;
 }
 function canReconnect(v: View): boolean {
-  return !v.meta.archived && v.meta.mode !== 'local'
+  return !v.meta.archived && !v.meta.missing && v.meta.mode !== 'local'
     && (v.meta.mode === 'control' || v.meta.detached === true || v.state !== 'connected');
 }
 function quickReconnectVisible(v: View): boolean {
@@ -925,10 +1023,20 @@ function makeLinkProvider(
   return { provider, linkHandler };
 }
 
+function missingMessage(v: View): string {
+  return `This tmux session no longer exists on ${v.meta.host || 'this Mac'}. Refresh servers, or close it.`;
+}
+
 async function mount(id: string, userInitiated = false): Promise<void> {
   const v = views.get(id);
   if (!v) return;
   if (v.meta.archived) { await resumeSession(id); return; }
+  if (v.meta.missing) {
+    // The tmux session is gone from its host: select the card but never touch the backend.
+    setStatus(missingMessage(v));
+    showToast(missingMessage(v));
+    return;
+  }
   v.meta.detached = false;
 
   // Ensure the project has a container in #term (one per project; tabs live inside it).
@@ -968,6 +1076,7 @@ async function mount(id: string, userInitiated = false): Promise<void> {
 // Shared by card activation and tunnel clicks. Starting a background workspace must not change
 // the selected terminal, and concurrent clicks must share the same backend creation.
 function connectSession(v: View): Promise<void> {
+  if (v.meta.missing) return Promise.reject(new Error(missingMessage(v)));
   if (v.connectionAttempt) return v.connectionAttempt;
   if (v.started) return Promise.resolve();
   const id = v.meta.id;
@@ -1053,6 +1162,7 @@ function ensurePortSession(v: View): Promise<void> {
   const epoch = v.portEpoch || 0;
   const attempt = (async () => {
     if (v.meta.archived) throw new Error('This workspace has been closed.');
+    if (v.meta.missing) throw new Error(missingMessage(v));
     // Ready can arrive before create_session returns and installs its backend in AppState.
     if (v.connectionAttempt) await v.connectionAttempt;
     if (v.manualReconnect) await v.manualReconnect;
@@ -1325,14 +1435,16 @@ function renderSidebar() {
     .sort(([, a], [, b]) => (b.meta.archivedAt || 0) - (a.meta.archivedAt || 0));
   for (const [id, v] of activeViews) {
     const li = document.createElement('li');
-    li.className = 'session' + (id === activeId ? ' active' : '') + (v.state === 'dead' ? ' dead' : '');
+    li.className = 'session' + (id === activeId ? ' active' : '') + (v.state === 'dead' ? ' dead' : '') + (v.meta.missing ? ' missing' : '');
     li.dataset.id = id;
     if (v.color) li.style.setProperty('--accent-bar', v.color);
     li.classList.toggle('has-color', !!v.color);
-    const state = v.meta.detached ? 'detached' : v.state;
+    const state = v.meta.missing ? 'missing' : v.meta.detached ? 'detached' : v.state;
     const detail = `${v.meta.host || 'Local'} · ${state}${v.tmuxVersion ? ' · tmux ' + v.tmuxVersion.join('.') : ''}`;
     li.innerHTML = `<span class="status-dots"><button type="button" class="icon-button connection" title="${escapeHtml(detail + ' · Connection details')}" aria-label="${escapeHtml(detail + ' · Connection details')}"><span class="dot ${v.meta.detached ? 'closed' : v.state}"></span></button></span>
       <span class="body"><span class="name-row"><span class="name" role="button" tabindex="0" title="${escapeHtml((v.meta.title || v.meta.session) + ' · ' + detail + ' · Double-click to rename')}">${escapeHtml(v.meta.title || v.meta.session || v.meta.kind)}</span>
+      ${v.meta.missing ? '<span class="sync-flag missing-flag" title="This tmux session no longer exists on its host">missing</span>'
+        : v.meta.maestriOrphan ? '<span class="sync-flag" title="Still in tmux, but its Maestri terminal no longer exists">not in Maestri</span>' : ''}
       ${sessionHasUnreadNotification(v) ? '<span class="notification-dot" aria-label="Unread notification"></span>' : ''}
       <span class="controls">${quickReconnectVisible(v) ? control('refresh', 'Reconnect', 'session-reconnect') : ''}${control('more', 'Workspace actions', 'workspace-menu')}</span></span>
       <span class="sub">${escapeHtml(detail)}</span>${renderTunnels(id, v)}</span>`;
@@ -2964,6 +3076,91 @@ discoverButton.addEventListener('click', async () => {
   }
 });
 
+// Create one backend session from `meta` and add its view. Shared by the import dialog and server
+// sync. Returns the new id; rejects (adding nothing) when create_session fails.
+async function importSession(meta: CreateSessionMeta): Promise<string> {
+  const res = await api.createSession(meta);
+  // Do not spread CreateSessionMeta: one-shot credentials must never enter persisted UI state.
+  const viewMeta: SessionMeta = {
+    id: res.id,
+    session: res.session,
+    host: meta.host,
+    kind: meta.kind,
+    transport: meta.transport,
+    mode: res.mode || meta.mode,
+    title: meta.title,
+  };
+  if (meta.maestriOrphan) viewMeta.maestriOrphan = true;
+  if (meta.maestriOrphan) viewMeta.maestriOrphan = true;
+  const tmuxPath = res.tmuxPath || meta.tmuxPath;
+  const tmuxVersion = res.tmuxVersion || meta.tmuxVersion;
+  const socketName = res.socketName || meta.socketName;
+  const tmuxCreatedAt = res.tmuxCreatedAt || meta.tmuxCreatedAt;
+  if (tmuxPath) viewMeta.tmuxPath = tmuxPath;
+  if (tmuxVersion) viewMeta.tmuxVersion = tmuxVersion;
+  if (socketName) viewMeta.socketName = socketName;
+  if (tmuxCreatedAt) viewMeta.tmuxCreatedAt = tmuxCreatedAt;
+  const v = makeView(viewMeta);
+  v.started = true;         // createSession already ran; mount() must not start it again
+  if (res.ready) {
+    v.state = 'connected';
+    v.inputReady = true;
+  }
+  return res.id;
+}
+
+const loadAllButton = requiredElement<HTMLButtonElement>('f-load-all');
+function updateLoadAllButton(): void {
+  loadAllButton.hidden = runtimeCapabilities.platform !== 'desktop';
+  setIcon(loadAllButton, 'download', 'Load all sessions on this server');
+  const caption = document.createElement('span');
+  caption.textContent = 'Load all';
+  loadAllButton.append(caption);
+}
+updateLoadAllButton();
+loadAllButton.addEventListener('click', async () => {
+  if (submittingSession) return;
+  const kind = fKind.value === 'local' ? 'local' : 'remote';
+  const host = kind === 'local' ? '' : fHost.value.trim();
+  if (kind === 'remote' && !host) {
+    errorEl.textContent = 'Enter a host before loading its sessions.';
+    fHost.focus();
+    return;
+  }
+  errorEl.textContent = '';
+  const transport = kind === 'local' ? 'local' : 'ssh';
+  const mode = runtimeCapabilities.nativeTabs && fControl.classList.contains('on') ? 'control' : 'plain';
+  const controls = Array.from(sessionForm.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>(
+    'input, button, select')).map(control => ({ control, disabled: control.disabled }));
+  submittingSession = true;
+  for (const { control } of controls) control.disabled = true;
+  sessionForm.setAttribute('aria-busy', 'true');
+  try {
+    const snapshot = snapshotRows(views);
+    const report = await api.syncServer(transport, host);
+    rememberServer(localStore(), { kind: transport, host });
+    await applyServerReport(report, snapshot);
+    const result = await importAdded(report, mode, (done, total) => {
+      discoveryEl.className = 'on';
+      discoveryEl.textContent = `Importing ${done} of ${total}…`;
+    });
+    if (result.errors.length) {
+      errorEl.textContent = `Imported ${result.imported} of ${result.total}. Could not import session: ${result.errors[0]}`;
+      return;
+    }
+    dialog.close('ok');
+    if (result.lastId) void mount(result.lastId);
+    else { setStatus('No new sessions to load.'); showToast('No new sessions to load. Server remembered for Refresh servers.'); }
+  } catch (err) {
+    errorEl.textContent = 'Could not load server: ' + (errorMessage(err) || 'unknown error');
+  } finally {
+    submittingSession = false;
+    sessionForm.removeAttribute('aria-busy');
+    for (const { control, disabled } of controls) control.disabled = disabled;
+    if (importMode) updateDiscoverySelection();
+  }
+});
+
 sessionForm.addEventListener('submit', async (event) => {
   const e = event as SubmitEvent;
   // form method=dialog closes automatically; only act on OK
@@ -3024,32 +3221,7 @@ sessionForm.addEventListener('submit', async (event) => {
         if (discoveredTmuxVersion) meta.tmuxVersion = discoveredTmuxVersion;
         discoveryCount.textContent = `Importing ${completed + 1} of ${batch.length}…`;
       }
-      const res = await api.createSession(meta);
-      // Do not spread CreateSessionMeta: one-shot credentials must never enter persisted UI state.
-      const viewMeta: SessionMeta = {
-        id: res.id,
-        session: res.session,
-        host: meta.host,
-        kind: meta.kind,
-        transport: meta.transport,
-        mode: res.mode || meta.mode,
-        title: meta.title,
-      };
-      const tmuxPath = res.tmuxPath || meta.tmuxPath;
-      const tmuxVersion = res.tmuxVersion || meta.tmuxVersion;
-      const socketName = res.socketName || meta.socketName;
-      const tmuxCreatedAt = res.tmuxCreatedAt || meta.tmuxCreatedAt;
-      if (tmuxPath) viewMeta.tmuxPath = tmuxPath;
-      if (tmuxVersion) viewMeta.tmuxVersion = tmuxVersion;
-      if (socketName) viewMeta.socketName = socketName;
-      if (tmuxCreatedAt) viewMeta.tmuxCreatedAt = tmuxCreatedAt;
-      const v = makeView(viewMeta);
-      v.started = true;         // createSession already ran; mount() must not start it again
-      if (res.ready) {
-        v.state = 'connected';
-        v.inputReady = true;
-      }
-      lastCreatedId = res.id;
+      lastCreatedId = await importSession(meta);
       completed++;
       if (selected) {
         const key = discoveryKey(selected);
@@ -3148,12 +3320,12 @@ async function init(reset = false): Promise<void> {
     : historyCount ? `${historyCount} closed session(s) in History` : 'no sessions — create one');
   // §20: reopen the LAST-USED project (fall back to the first) so the app resumes where you left off.
   // The project restores its own last-active tab once its windows arrive (see onWindow).
-  const autoOpen = activePersisted.filter((meta) => !meta.detached);
+  const autoOpen = activePersisted.filter((meta) => !meta.detached && !meta.missing);
   if (autoOpen.length && runtimeCapabilities.platform !== 'mobile') {
     const first = autoOpen[0];
     if (first) {
       const remembered = lastActive ? views.get(lastActive) : undefined;
-      const target = remembered && !remembered.meta.archived && !remembered.meta.detached ? lastActive! : first.id;
+      const target = remembered && !remembered.meta.archived && !remembered.meta.detached && !remembered.meta.missing ? lastActive! : first.id;
       void mount(target);
     }
   }

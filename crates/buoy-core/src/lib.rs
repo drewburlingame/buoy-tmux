@@ -3,7 +3,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 
 mod maestri;
-pub use maestri::{maestri_metadata_script, maestri_session_title, parse_maestri_metadata, MaestriLabels};
+pub use maestri::{maestri_metadata_script, maestri_session_title, maestri_status, MaestriStatus, parse_maestri_metadata, MaestriLabels};
 
 pub const REMOTE_STATE_SCHEMA_VERSION: u32 = 1;
 pub const REMOTE_STATE_FILE_CAP: usize = 256 * 1024;
