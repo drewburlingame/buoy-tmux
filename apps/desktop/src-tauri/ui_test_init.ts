@@ -28,6 +28,17 @@ interface TestBackend {
     updated: Array<{ id: string; previousTitle: string | null; title: string }>;
     unchanged: number; unmatched: number; skipped: number; failedHosts: number;
   };
+  /** Canned sync_server report (shared by every host) plus saved-row side effects like the backend. */
+  serverSync?: {
+    report: {
+      kind?: string; host?: string; tmuxPath: string; tmuxVersion: number[] | null;
+      added: Array<{ socketName: string; name: string; created: number; windows: number; title: string; maestriOrphan: boolean }>;
+      retitled: Array<{ id: string; previousTitle: string | null; title: string }>;
+      missing: string[]; restored: string[]; orphaned: string[]; stopped?: string[];
+      unchanged: number; skipped: number; maestriKnown: boolean;
+    };
+    clearOrphans?: string[];
+  };
   uploadReport?: { directory: string; cancelled: boolean; warnings: string[]; items: Array<{ name: string; status: string; detail: string }> };
   files?: Record<string, { data_b64: string; size: number; truncated: boolean }>;
   scriptedPreviewUrl?: string;
@@ -72,6 +83,8 @@ interface CommandArgs {
   tabColor?: unknown;
   tabs?: unknown[];
   sshPassword?: string;
+  kind?: string;
+  host?: string;
 }
 
 interface TestCalls {
@@ -197,6 +210,26 @@ interface Window {
         }
         return report;
       }
+      case 'sync_server': {
+        const sync = clone(backend.serverSync);
+        if (!sync) throw new Error('no serverSync fixture');
+        const report = { ...sync.report, stopped: sync.report.stopped ?? sync.report.missing, kind: String(args.kind), host: String(args.host ?? '') };
+        const row = (id: string) => fixture.sessions.find(session => session.id === id);
+        for (const patch of report.retitled) {
+          const saved = row(patch.id);
+          if (saved) saved.title = patch.title;
+        }
+        for (const id of report.missing) {
+          const saved = row(id);
+          if (saved) saved.missing = true;
+          // The backend ends a missing row's connection and says so like any backend exit.
+          emit('session:exit', { id });
+        }
+        for (const id of report.restored) { const saved = row(id); if (saved) delete saved.missing; }
+        for (const id of report.orphaned) { const saved = row(id); if (saved) saved.maestriOrphan = true; }
+        for (const id of sync.clearOrphans ?? []) { const saved = row(id); if (saved) delete saved.maestriOrphan; }
+        return report;
+      }
       case 'discover_tmux_sessions': return clone(backend.discovery ?? {
         tmuxPath: '/usr/bin/tmux', tmuxVersion: [3, 6], sessions: [],
       });
@@ -222,6 +255,7 @@ interface Window {
           emit('session:ready', { id });
         }
         const existing = fixture.sessions.find((session) => session.id === id);
+        if (existing?.missing && !existing.restorePending) throw new Error('session is missing from tmux');
         const stored = {
           id,
           host: String(meta.host ?? existing?.host ?? ''),
@@ -231,6 +265,7 @@ interface Window {
           title: String(meta.title ?? existing?.title ?? ''),
           archived: false,
           detached: false,
+          ...(meta.maestriOrphan ? { maestriOrphan: true } : {}),
         };
         if (existing) Object.assign(existing, stored); else fixture.sessions.push(stored);
         return {
@@ -260,7 +295,7 @@ interface Window {
       }
       case 'session_close': {
         const stored = fixture.sessions.find((session) => session.id === args.id);
-        if (stored) { stored.archived = true; stored.detached = false; }
+        if (stored) { stored.archived = true; stored.detached = false; stored.restorePending = true; delete stored.missing; }
         return null;
       }
       case 'session_resume': {

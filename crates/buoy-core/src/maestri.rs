@@ -125,6 +125,80 @@ mod tests {
         assert!(title.ends_with('…'));
     }
 
+    fn frame_with(records: Vec<serde_json::Value>, complete: bool, ambiguous: Vec<&str>) -> Vec<u8> {
+        let json = serde_json::to_vec(&json!({"version": 1, "terminals": records,
+            "complete": complete, "ambiguous": ambiguous})).unwrap();
+        format!("BUOY_MAESTRI\t{}\n", STANDARD.encode(json)).into_bytes()
+    }
+
+    fn session() -> String {
+        format!("maestri-{ID}")
+    }
+
+    #[test]
+    fn status_not_maestri_for_other_sockets_and_names() {
+        let labels = parse_maestri_metadata(&frame_with(vec![label(ID, "orch")], true, vec![]));
+        for (socket, name) in [("dtapp3-7", session()), ("default", ID.to_string()),
+            ("default", "maestri-not-a-uuid".to_string())] {
+            assert_eq!(maestri_status(&labels, socket, &name), MaestriStatus::NotMaestri);
+        }
+    }
+
+    #[test]
+    fn status_labeled_unlabeled_when_listing_is_complete() {
+        let labels = parse_maestri_metadata(&frame_with(vec![label(ID, "orch")], true, vec![]));
+        assert!(labels.is_authoritative());
+        assert_eq!(maestri_status(&labels, "default", &session()),
+            MaestriStatus::Labeled("Project / Ground / orch".into()));
+        assert_eq!(maestri_status(&labels, "default", "maestri-11111111111111111111111111111111"),
+            MaestriStatus::Unlabeled);
+    }
+
+    #[test]
+    fn status_unknown_without_listing_or_when_truncated() {
+        let none = parse_maestri_metadata(b"");
+        assert!(!none.is_authoritative());
+        assert_eq!(maestri_status(&none, "default", &session()), MaestriStatus::Unknown);
+        let truncated = parse_maestri_metadata(&frame_with(vec![label(ID, "orch")], false, vec![]));
+        assert!(!truncated.is_authoritative());
+        // "Not in Maestri" needs an authoritative listing; a label that is present does not.
+        let missing_id = "maestri-11111111111111111111111111111111";
+        assert_eq!(maestri_status(&truncated, "default", missing_id), MaestriStatus::Unknown);
+        assert_eq!(maestri_status(&truncated, "default", &session()),
+            MaestriStatus::Labeled("Project / Ground / orch".into()));
+        // A listing from an older collector has no `complete` field: not authoritative.
+        let old = parse_maestri_metadata(&frame(vec![label(ID, "orch")]));
+        assert_eq!(maestri_status(&old, "default", missing_id), MaestriStatus::Unknown);
+        assert!(matches!(maestri_status(&old, "default", &session()), MaestriStatus::Labeled(_)));
+        let bad = parse_maestri_metadata(b"BUOY_MAESTRI\tnot base64\n");
+        assert_eq!(maestri_status(&bad, "default", &session()), MaestriStatus::Unknown);
+    }
+
+    #[test]
+    fn empty_complete_listing_is_authoritative_and_everything_is_unlabeled() {
+        let labels = parse_maestri_metadata(&frame_with(vec![], true, vec![]));
+        assert!(labels.is_authoritative());
+        assert_eq!(maestri_status(&labels, "default", &session()), MaestriStatus::Unlabeled);
+        assert_eq!(maestri_status(&labels, "default", "plain"), MaestriStatus::NotMaestri);
+    }
+
+    #[test]
+    fn status_unknown_for_ambiguous_ids_only() {
+        let other = "cccccccc111122223333dddddddddddd";
+        // Collector-reported ambiguity, and parser-detected conflict, both leave only that id unknown.
+        let labels = parse_maestri_metadata(&frame_with(
+            vec![label(other, "ok")], true, vec!["AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB"]));
+        assert!(labels.is_authoritative());
+        assert_eq!(maestri_status(&labels, "default", &session()), MaestriStatus::Unknown);
+        assert!(matches!(maestri_status(&labels, "default", &format!("maestri-{other}")),
+            MaestriStatus::Labeled(_)));
+        let conflict = parse_maestri_metadata(&frame_with(
+            vec![label(ID, "one"), label(ID, "two")], true, vec![]));
+        assert_eq!(maestri_status(&conflict, "default", &session()), MaestriStatus::Unknown);
+        let invalid = parse_maestri_metadata(&frame_with(vec![label(ID, "bad\nname")], true, vec![]));
+        assert_eq!(maestri_status(&invalid, "default", &session()), MaestriStatus::Unknown);
+    }
+
     #[cfg(unix)]
     #[test]
     fn host_script_returns_only_fixture_metadata_and_never_writes_maestri() {
@@ -185,6 +259,63 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn host_script_reports_an_unnamed_terminal_as_unknown_not_missing() {
+        if !std::process::Command::new("python3")
+            .args(["-I", "-c", "import json"])
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            eprintln!("SKIP: optional host Python is unavailable");
+            return;
+        }
+        let other = "cccccccc111122223333dddddddddddd";
+        let home = std::env::temp_dir().join(format!("buoy-maestri-unnamed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let folder = home.join(".maestri/workspaces/10000000-0000-0000-0000-000000000001");
+        std::fs::create_dir_all(&folder).unwrap();
+        let terminal = |id: &str, name: &str| json!({"id": id, "content": {"terminal": {"_0": {
+            "id": id, "name": name}}}});
+        std::fs::write(folder.join("workspace.json"), serde_json::to_vec(&json!({
+            "schemaVersion": 2, "type": "workspace", "payload": {
+                "name": "Project", "floors": [], "nodes": [terminal(ID, ""), terminal(other, "worker")]}
+        })).unwrap()).unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &maestri_metadata_script()]).env("HOME", &home).output().unwrap();
+        let labels = parse_maestri_metadata(&output.stdout);
+        assert!(labels.is_authoritative());
+        assert_eq!(maestri_status(&labels, "default", &format!("maestri-{ID}")), MaestriStatus::Unknown);
+        assert!(matches!(maestri_status(&labels, "default", &format!("maestri-{other}")), MaestriStatus::Labeled(_)));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_script_with_no_terminals_is_an_authoritative_empty_listing() {
+        if !std::process::Command::new("python3")
+            .args(["-I", "-c", "import json"])
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            eprintln!("SKIP: optional host Python is unavailable");
+            return;
+        }
+        let home = std::env::temp_dir().join(format!("buoy-maestri-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".maestri/workspaces")).unwrap();
+        let run = || std::process::Command::new("/bin/sh")
+            .args(["-c", &maestri_metadata_script()]).env("HOME", &home).output().unwrap();
+        let labels = parse_maestri_metadata(&run().stdout);
+        assert!(labels.is_authoritative());
+        assert_eq!(maestri_status(&labels, "default", &format!("maestri-{ID}")), MaestriStatus::Unlabeled);
+        // No Maestri workspaces directory at all: no listing, nothing concluded.
+        std::fs::remove_dir_all(home.join(".maestri")).unwrap();
+        let none = parse_maestri_metadata(&run().stdout);
+        assert_eq!(maestri_status(&none, "default", &format!("maestri-{ID}")), MaestriStatus::Unknown);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn missing_metadata_or_python_does_not_fail_discovery() {
         let home = std::env::temp_dir().join(format!(
             "buoy-maestri-{}-{}",
@@ -212,10 +343,56 @@ mod tests {
 struct Listing {
     version: u32,
     terminals: Vec<TerminalLabel>,
+    /// False (or absent) when the collector hit a cap or skipped input: not authoritative.
+    #[serde(default)]
+    complete: bool,
+    /// Ids the collector dropped because two records disagreed.
+    #[serde(default)]
+    ambiguous: Vec<String>,
 }
 
+/// Parsed listing: labels by uuid, uuids the collector or parser dropped as ambiguous/invalid, and
+/// whether the listing is authoritative (at least one valid listing, none truncated or rejected).
+/// Only an authoritative listing may say a Maestri terminal no longer exists.
 #[derive(Debug, Default)]
-pub struct MaestriLabels(HashMap<String, TerminalLabel>);
+pub struct MaestriLabels(HashMap<String, TerminalLabel>, HashSet<String>, bool);
+
+impl MaestriLabels {
+    pub fn is_authoritative(&self) -> bool {
+        self.2
+    }
+}
+
+/// What the Maestri listing says about one tmux session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaestriStatus {
+    /// Not a default-socket `maestri-<uuid>` session: Maestri has no say.
+    NotMaestri,
+    Labeled(String),
+    /// A complete listing was read and does not contain this terminal.
+    Unlabeled,
+    /// No complete listing (and no label for this id), or this id was ambiguous: conclude nothing.
+    Unknown,
+}
+
+pub fn maestri_status(labels: &MaestriLabels, socket: &str, session: &str) -> MaestriStatus {
+    if socket != "default" {
+        return MaestriStatus::NotMaestri;
+    }
+    let Some(id) = session.strip_prefix("maestri-").and_then(normalize_uuid) else {
+        return MaestriStatus::NotMaestri;
+    };
+    if labels.1.contains(&id) {
+        return MaestriStatus::Unknown;
+    }
+    // A label that is present is true even in an incomplete listing; only "not in Maestri" needs
+    // the whole listing.
+    match maestri_session_title(labels, socket, session) {
+        Some(title) => MaestriStatus::Labeled(title),
+        None if labels.2 => MaestriStatus::Unlabeled,
+        None => MaestriStatus::Unknown,
+    }
+}
 
 /// Fail-open enhancement: absent metadata/Python or collector errors must not
 /// change the exit status or results of the ordinary tmux discovery script.
@@ -253,26 +430,41 @@ pub fn parse_maestri_metadata(stdout: &[u8]) -> MaestriLabels {
     let mut labels = HashMap::new();
     let mut ambiguous = HashSet::new();
     let mut total = 0;
+    let mut valid = 0;
+    let mut degraded = false;
     for encoded in String::from_utf8_lossy(stdout)
         .lines()
         .filter_map(|line| line.strip_prefix("BUOY_MAESTRI\t"))
         .take(8)
     {
         if encoded.len() > ((LIST_CAP + 2) / 3) * 4 {
+            degraded = true;
             continue;
         }
         let Ok(bytes) = STANDARD.decode(encoded) else {
+            degraded = true;
             continue;
         };
         total += bytes.len();
         if total > LIST_CAP {
+            degraded = true;
             break;
         }
         let Ok(listing) = serde_json::from_slice::<Listing>(&bytes) else {
+            degraded = true;
             continue;
         };
         if listing.version != 1 || listing.terminals.len() > RECORD_CAP {
+            degraded = true;
             continue;
+        }
+        valid += 1;
+        degraded |= !listing.complete || listing.ambiguous.len() > RECORD_CAP;
+        for id in listing.ambiguous.iter().take(RECORD_CAP) {
+            if let Some(id) = normalize_uuid(id) {
+                labels.remove(&id);
+                ambiguous.insert(id);
+            }
         }
         for mut label in listing.terminals {
             let Some(id) = normalize_uuid(&label.id) else {
@@ -282,8 +474,13 @@ pub fn parse_maestri_metadata(stdout: &[u8]) -> MaestriLabels {
             if !valid_field(&label.name)
                 || !valid_field(&label.workspace)
                 || !valid_field(&label.floor)
-                || ambiguous.contains(&id)
             {
+                // A real terminal we cannot title: never report it as missing from Maestri.
+                labels.remove(&id);
+                ambiguous.insert(id);
+                continue;
+            }
+            if ambiguous.contains(&id) {
                 continue;
             }
             if labels.get(&id).is_some_and(|old| old != &label) {
@@ -291,10 +488,12 @@ pub fn parse_maestri_metadata(stdout: &[u8]) -> MaestriLabels {
                 ambiguous.insert(id);
             } else if labels.len() < RECORD_CAP {
                 labels.insert(id, label);
+            } else {
+                degraded = true;
             }
         }
     }
-    MaestriLabels(labels)
+    MaestriLabels(labels, ambiguous, valid > 0 && !degraded)
 }
 
 /// Only default-server Maestri UUIDs are eligible; callers keep existing Buoy

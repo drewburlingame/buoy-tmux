@@ -54,27 +54,41 @@ def read_workspace(path, remaining):
 
 
 def collect():
+    return collect_full()[0]
+
+
+def collect_full():
+    """(records, ambiguous ids, complete). `complete` is False whenever a cap or an unreadable
+    input may have hidden a terminal, so the caller never concludes "not in Maestri" from it."""
+    complete = True
     root = Path.home() / ".maestri/workspaces"
     if root.is_symlink() or root.parent.is_symlink() or not root.is_dir():
-        return []
+        return [], [], False
     folders = []
     try:
         with os.scandir(root) as entries:
             for index, entry in enumerate(entries):
                 if index >= WORKSPACE_CAP:
+                    complete = False
                     break
                 if uuid(entry.name) and entry.is_dir(follow_symlinks=False):
                     folders.append(Path(entry.path))
     except OSError:
-        return []
+        return [], [], False
     records = {}
     ambiguous = set()
     total = 0
     visited = 0
 
     def add(identity, name, workspace, floor):
+        nonlocal complete
         identity = uuid(identity)
-        if not identity or identity in ambiguous or not name:
+        if not identity or identity in ambiguous:
+            return
+        if not name:
+            # A real terminal we cannot title must read as unknown, never as absent from Maestri.
+            records.pop(identity, None)
+            ambiguous.add(identity)
             return
         record = {"id": identity, "name": name, "workspace": workspace, "floor": floor}
         if identity in records and records[identity] != record:
@@ -82,29 +96,41 @@ def collect():
             ambiguous.add(identity)
         elif len(records) < RECORD_CAP:
             records[identity] = record
+        else:
+            complete = False
 
     for folder in sorted(folders):
         if total >= TOTAL_CAP:
+            complete = False
             break
         try:
             raw, size = read_workspace(folder / "workspace.json", TOTAL_CAP - total)
         except OSError:
+            # Gone between enumeration and reading (FileNotFoundError included): what it held is
+            # unknown, so the listing cannot say a terminal is absent.
+            complete = False
             continue
         total += size
         if total > TOTAL_CAP:
+            complete = False
             break
         if raw is None:
+            complete = False
             continue
         try:
             document = json.loads(raw)
         except (ValueError, RecursionError):
+            complete = False
             continue
         if not isinstance(document, dict) or document.get("schemaVersion") != 2:
+            complete = False
             continue
         if document.get("type") != "workspace":
+            complete = False
             continue
         payload = document.get("payload")
         if not isinstance(payload, dict):
+            complete = False
             continue
         workspace = clean(payload.get("name")) or "Maestri"
         levels = [("Ground", payload.get("nodes", []))]
@@ -114,14 +140,22 @@ def collect():
                 if isinstance(floor, dict):
                     levels.append((clean(floor.get("name")) or "Unnamed floor",
                                    floor.get("nodes", [])))
+                else:
+                    complete = False
+        else:
+            complete = False
         for floor, nodes in levels:
             if not isinstance(nodes, list):
+                # Terminals may hide in what we cannot read.
+                complete = False
                 continue
             stack = [(node, 0) for node in nodes[:NODE_CAP]]
             while stack and visited < NODE_CAP:
                 node, depth = stack.pop()
                 visited += 1
                 if depth > 64:
+                    # Skipped, and a terminal may sit below it.
+                    complete = False
                     continue
                 if isinstance(node, dict):
                     content = node.get("content")
@@ -131,26 +165,35 @@ def collect():
                         name = clean(terminal.get("name"))
                         add(terminal.get("id"), name, workspace, floor)
                         add(node.get("id"), name, workspace, floor)
+                    elif isinstance(content, dict) and "terminal" in content:
+                        # A terminal we cannot read is not an absent one.
+                        complete = False
                     for value in node.values():
                         if isinstance(value, (dict, list)):
                             stack.append((value, depth + 1))
                 elif isinstance(node, list):
                     stack.extend((value, depth + 1) for value in node[:NODE_CAP])
+            if stack:
+                complete = False
     result = []
     length = 32
     for identity in sorted(records):
         record = records[identity]
         length += len(json.dumps(record, ensure_ascii=False).encode("utf-8")) + 1
         if length > OUTPUT_CAP:
+            complete = False
             break
         result.append(record)
-    return result
+    return result, sorted(ambiguous)[:RECORD_CAP], complete and len(ambiguous) <= RECORD_CAP
 
 
 def main():
-    records = collect()
-    if records:
-        raw = json.dumps({"version": 1, "terminals": records},
+    records, ambiguous, complete = collect_full()
+    # A readable listing with zero terminals is still a listing: it is what lets the app flag a
+    # `maestri-<uuid>` session whose terminal is gone. Without the directory there is no listing.
+    if records or complete:
+        raw = json.dumps({"version": 1, "terminals": records, "complete": complete,
+                          "ambiguous": ambiguous},
                          ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(raw) <= OUTPUT_CAP:
             sys.stdout.write("BUOY_MAESTRI\t" + base64.b64encode(raw).decode("ascii") + "\n")

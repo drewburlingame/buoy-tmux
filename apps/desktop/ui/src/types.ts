@@ -16,6 +16,8 @@ export type {
   SessionMode,
   SessionState,
   SessionTransport,
+  SyncAdd,
+  SyncReport,
   TerminalAPI,
   TerminalDataEvent,
   TerminalExitEvent,

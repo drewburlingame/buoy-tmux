@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     io::Read,
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -14,6 +14,7 @@ use crate::{session_store::SessionMeta, validation};
 
 const HOST_CAP: usize = 16;
 const OUTPUT_CAP: usize = 192 * 1024;
+const ERROR_CAP: usize = 8 * 1024;
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize)]
@@ -84,23 +85,32 @@ fn stop(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-/// Kill only this collector's freshly created process group on timeout/oversized output.
-fn bounded_output(mut command: Command, timeout: Duration) -> Result<Vec<u8>, String> {
+/// Kill only this command's freshly created process group on timeout/oversized output. Stdout is
+/// capped at `cap` bytes; stderr keeps its first few KB (the rest is drained so the child never
+/// blocks on a full pipe). `what` names the operation in error text.
+pub(crate) fn bounded_run(mut command: Command, timeout: Duration, cap: usize, what: &str) -> Result<Output, String> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .spawn().map_err(|_| "Could not start metadata lookup.")?;
-    let stdout = child.stdout.take().ok_or("Metadata output unavailable.")?;
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|_| format!("Could not start {what}."))?;
+    let stdout = child.stdout.take().ok_or_else(|| format!("{what} output unavailable."))?;
+    let mut stderr = child.stderr.take().ok_or_else(|| format!("{what} output unavailable."))?;
     let oversized = std::sync::Arc::new(AtomicBool::new(false));
     let flag = oversized.clone();
     let reader = thread::spawn(move || {
         let mut bytes = Vec::new();
-        let result = stdout.take((OUTPUT_CAP + 1) as u64).read_to_end(&mut bytes);
-        if bytes.len() > OUTPUT_CAP { flag.store(true, Ordering::Release); }
+        let result = stdout.take((cap + 1) as u64).read_to_end(&mut bytes);
+        if bytes.len() > cap { flag.store(true, Ordering::Release); }
         result.map(|_| bytes)
+    });
+    let err_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = (&mut stderr).take(ERROR_CAP as u64).read_to_end(&mut bytes);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        bytes
     });
     let start = Instant::now();
     let status = loop {
@@ -108,7 +118,8 @@ fn bounded_output(mut command: Command, timeout: Duration) -> Result<Vec<u8>, St
             stop(&mut child);
             let _ = child.wait();
             let _ = reader.join();
-            return Err("Metadata lookup exceeded its time or output limit.".into());
+            let _ = err_reader.join();
+            return Err(format!("{what} exceeded its time or output limit."));
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -117,23 +128,32 @@ fn bounded_output(mut command: Command, timeout: Duration) -> Result<Vec<u8>, St
                 stop(&mut child);
                 let _ = child.wait();
                 let _ = reader.join();
-                return Err("Metadata lookup failed.".into());
+                let _ = err_reader.join();
+                return Err(format!("{what} failed."));
             }
         }
     };
     // A shell can exit while a child still owns stdout: the deadline covers pipe draining too.
-    while !reader.is_finished() {
+    while !(reader.is_finished() && err_reader.is_finished()) {
         if start.elapsed() >= timeout {
             stop(&mut child);
             let _ = reader.join();
-            return Err("Metadata output timed out.".into());
+            let _ = err_reader.join();
+            return Err(format!("{what} timed out."));
         }
         thread::sleep(Duration::from_millis(20));
     }
-    let bytes = reader.join().map_err(|_| "Metadata reader failed.")?
-        .map_err(|_| "Could not read metadata.")?;
-    if !status.success() || bytes.len() > OUTPUT_CAP { return Err("Metadata lookup failed.".into()); }
-    Ok(bytes)
+    let stdout = reader.join().map_err(|_| format!("{what} reader failed."))?
+        .map_err(|_| format!("Could not read {what}."))?;
+    let stderr = err_reader.join().unwrap_or_default();
+    if stdout.len() > cap { return Err(format!("{what} failed.")); }
+    Ok(Output { status, stdout, stderr })
+}
+
+fn bounded_output(command: Command, timeout: Duration) -> Result<Vec<u8>, String> {
+    let output = bounded_run(command, timeout, OUTPUT_CAP, "Metadata lookup")?;
+    if !output.status.success() { return Err("Metadata lookup failed.".into()); }
+    Ok(output.stdout)
 }
 
 type LabelsByHost = BTreeMap<(String, String), buoy_core::MaestriLabels>;

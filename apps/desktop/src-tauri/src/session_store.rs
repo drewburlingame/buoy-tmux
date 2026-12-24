@@ -102,7 +102,16 @@ pub struct SessionMeta {
     /// server. This complements `recovery_tabs`, which belongs to explicit Close/History.
     #[serde(default)]
     pub recovery_windows: Vec<RecoveryWindow>,
+    /// A server sync found no such tmux session on its host. The row is kept (never deleted) but
+    /// must not be attached: `new-session -A` would silently create a blank one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub missing: bool,
+    /// Still running in tmux, but its Maestri terminal no longer exists.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub maestri_orphan: bool,
 }
+
+fn is_false(value: &bool) -> bool { !*value }
 
 fn default_transport() -> String { "ssh".into() }
 fn default_mode() -> String { "plain".into() }
@@ -166,6 +175,20 @@ impl SessionStore {
         self.load_locked()
     }
 
+    /// Like `load`, but a file that exists and cannot be read or parsed is an error instead of an
+    /// empty store (for callers that must not act on "nothing saved" when it is really "unreadable").
+    pub fn try_load(&self) -> Result<Vec<SessionMeta>, String> {
+        let _guard = self.io.lock().unwrap();
+        match std::fs::read_to_string(&self.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(format!("could not read sessions.json: {error}")),
+            Ok(raw) => match serde_json::from_str::<Vec<SessionMeta>>(&raw) {
+                Ok(parsed) => Ok(Self::sanitize(parsed)),
+                Err(error) => Err(format!("sessions.json is unreadable or incompatible: {error}")),
+            },
+        }
+    }
+
     fn load_locked(&self) -> Vec<SessionMeta> {
         let raw = match std::fs::read_to_string(&self.path) {
             Ok(r) => r,
@@ -175,6 +198,10 @@ impl SessionStore {
             Ok(p) => p,
             Err(_) => return Vec::new(), // corrupt => empty, no throw
         };
+        Self::sanitize(parsed)
+    }
+
+    fn sanitize(parsed: Vec<SessionMeta>) -> Vec<SessionMeta> {
         let mut out: Vec<SessionMeta> = Vec::new();
         for mut e in parsed {
             if validate_session(&e.session).is_err() { continue; }
@@ -349,6 +376,7 @@ mod tests {
             archived: false, archived_at: None,
             detached: false, recovery_tabs: vec![], restore_pending: false,
             recovery_windows: vec![],
+            missing: false, maestri_orphan: false,
         };
         let json = serde_json::to_string(&m).unwrap();
         assert!(json.contains("\"tmuxPath\""), "must serialize camelCase tmuxPath");
@@ -378,6 +406,7 @@ mod tests {
             archived: false, archived_at: None,
             detached: false, recovery_tabs: vec![], restore_pending: false,
             recovery_windows: vec![],
+            missing: false, maestri_orphan: false,
         };
         store.save(&[mk("l1", "control"), mk("l2", "plain"), mk("l3", "local")]);
         let loaded = store.load();
@@ -431,6 +460,7 @@ mod tests {
             archived: false, archived_at: None,
             detached: false, recovery_tabs: vec![], restore_pending: false,
             recovery_windows: vec![],
+            missing: false, maestri_orphan: false,
         };
         store.save(&[mk("a", 0), mk("b", 1)]);
         assert!(store.load().iter().all(|s| !s.attach_ok), "fresh rows start unproven");
@@ -463,6 +493,7 @@ mod tests {
             tab_colors: Default::default(), archived: false, archived_at: None,
             detached: false, recovery_tabs: vec![], restore_pending: false,
             socket_name: None, tmux_created_at: None, recovery_windows: vec![],
+            missing: false, maestri_orphan: false,
         };
         store.save(&[original]);
         assert!(store.set_archived("resume-me", true, Some(1234)));
@@ -501,6 +532,7 @@ mod tests {
             archived: false, archived_at: None,
             detached: false, recovery_tabs: vec![], restore_pending: false,
             recovery_windows: vec![],
+            missing: false, maestri_orphan: false,
         };
         // save() assigns order by array position; load() returns in that order.
         store.save(&[mk("a", 0, None), mk("b", 1, Some("#a6e3a1"))]);
@@ -550,5 +582,17 @@ mod tests {
         assert_eq!(reloaded[0].recovery_windows[0].name, "next");
         assert_eq!(reloaded[0].recovery_windows[0].automatic_rename, Some(false));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_and_orphan_flags_default_false_round_trip_and_stay_out_of_clean_json() {
+        let old: SessionMeta = serde_json::from_str(
+            r#"{"id":"a","host":"","session":"s","transport":"local"}"#).unwrap();
+        assert!(!old.missing && !old.maestri_orphan);
+        assert!(!serde_json::to_string(&old).unwrap().contains("issing"));
+        let flagged = SessionMeta { missing: true, maestri_orphan: true, ..old };
+        let json = serde_json::to_string(&flagged).unwrap();
+        assert!(json.contains("\"missing\":true") && json.contains("\"maestriOrphan\":true"));
+        assert_eq!(serde_json::from_str::<SessionMeta>(&json).unwrap(), flagged);
     }
 }

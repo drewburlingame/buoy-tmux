@@ -392,6 +392,7 @@ mod tests {
             recovery_tabs: vec![],
             restore_pending: false,
             recovery_windows: vec![],
+            missing: false, maestri_orphan: false,
         };
         let socket = socket(&meta);
         let status = Command::new(&probe.tmux_path)

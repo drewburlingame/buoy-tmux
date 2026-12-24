@@ -73,11 +73,78 @@ class MetadataTests(unittest.TestCase):
         self.assertNotIn(b"DO_NOT_TRANSMIT", decoded)
         self.assertEqual(set(data["terminals"][0]), {"id", "name", "workspace", "floor"})
 
+    def test_completeness_and_ambiguity_are_reported(self):
+        self.write(document())
+        records, ambiguous, complete = collector.collect_full()
+        self.assertEqual((len(records), ambiguous, complete), (2, [], True))
+        self.write(document(nodes=[node("one"), node("two")]), 2)
+        self.assertIn(TERMINAL.replace("-", "").lower(), collector.collect_full()[1])
+        with patch.object(collector, "RECORD_CAP", 1):
+            self.assertFalse(collector.collect_full()[2])
+        broken = self.write(document(), 3)
+        broken.write_text("{broken")
+        self.assertFalse(collector.collect_full()[2])
+
+    def test_zero_terminals_still_emits_a_complete_empty_frame(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            collector.main()
+        prefix, encoded = output.getvalue().strip().split("\t")
+        self.assertEqual(prefix, "BUOY_MAESTRI")
+        data = json.loads(base64.b64decode(encoded))
+        self.assertEqual((data["terminals"], data["complete"], data["ambiguous"]), ([], True, []))
+
+    def test_no_workspaces_directory_emits_nothing(self):
+        self.root.rmdir()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            collector.main()
+        self.assertEqual(output.getvalue(), "")
+
     def test_corrupt_file_does_not_hide_a_healthy_workspace(self):
         path = self.write(document())
         path.write_text("{broken")
         self.write(document(), 2)
         self.assertEqual(len(collector.collect()), 2)
+
+    def test_a_workspace_that_vanishes_before_it_is_read_is_incomplete(self):
+        self.write(document())
+        # Enumerated as a workspace folder, but its workspace.json is gone by the time it is read.
+        (self.root / "10000000-0000-0000-0000-000000000002").mkdir()
+        records, ambiguous, complete = collector.collect_full()
+        self.assertEqual(len(records), 2)
+        self.assertFalse(complete)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            collector.main()
+        frame = json.loads(base64.b64decode(output.getvalue().split("\t")[1]))
+        self.assertFalse(frame["complete"])
+
+    def test_malformed_nodes_make_the_listing_incomplete(self):
+        for bad in (document(nodes="oops"), document(nodes={"a": 1}),
+                    document(floors=[{"name": "Jira", "nodes": "oops"}]),
+                    document(floors="oops")):
+            with self.subTest(bad=bad):
+                self.write(bad)
+                records, _, complete = collector.collect_full()
+                self.assertFalse(complete)
+                self.write(document(), 1)
+
+    def test_a_skipped_node_or_terminal_payload_makes_the_listing_incomplete(self):
+        deep = node("deep", "EEEEEEEE-1111-2222-3333-FFFFFFFFFFFF", "99999999-1111-2222-3333-FFFFFFFFFFFF")
+        for _ in range(70):
+            deep = {"child": deep}
+        for name, bad in (("too deep", document(nodes=[deep])),
+                          ("terminal payload not an object", document(nodes=[{"id": NODE, "content": {"terminal": {"_0": "oops"}}}])),
+                          ("terminal variant not an object", document(nodes=[{"id": NODE, "content": {"terminal": "oops"}}]))):
+            with self.subTest(name=name):
+                self.write(bad)
+                self.assertFalse(collector.collect_full()[2])
+        self.write(document())
+        self.assertTrue(collector.collect_full()[2])
+
+    def test_a_wellformed_workspace_stays_complete(self):
+        self.write(document(floors=[{"name": "Jira", "nodes": []}]))
+        self.assertTrue(collector.collect_full()[2])
 
     def test_missing_and_unsupported_metadata_falls_back(self):
         self.assertEqual(collector.collect(), [])
@@ -104,6 +171,14 @@ class MetadataTests(unittest.TestCase):
     def test_blank_and_invalid_ids_are_ignored(self):
         self.write(document(nodes=[node("", "bad", "bad"), node("worker", "bad", "bad")]))
         self.assertEqual(collector.collect(), [])
+
+    def test_unnamed_terminal_is_ambiguous_not_absent(self):
+        other = "11111111-1111-1111-1111-111111111111"
+        self.write(document(nodes=[node("", TERMINAL, NODE), node("worker", other, other)]))
+        records, ambiguous, complete = collector.collect_full()
+        self.assertEqual([item["id"] for item in records], [other.replace("-", "")])
+        self.assertEqual(ambiguous, sorted([TERMINAL.replace("-", "").lower(), NODE.replace("-", "").lower()]))
+        self.assertTrue(complete)
 
     def test_per_file_and_total_input_caps(self):
         path = self.write(document())

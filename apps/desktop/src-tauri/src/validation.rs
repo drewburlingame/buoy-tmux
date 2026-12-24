@@ -271,7 +271,8 @@ pub fn build_local_tmux_args(raw_session: &str, tmux_path: &str, socket: &str) -
     if socket == "default" {
         // Import means attach, never silently create. If a reboot removed this session, the
         // recovery preflight recreates its saved windows first; a failed preflight stays visible.
-        args.extend(["attach-session".into(), "-t".into(), session]);
+        // `=` makes the target an exact name: a bare `work` would also attach `workshop`.
+        args.extend(["attach-session".into(), "-t".into(), format!("={session}")]);
     } else {
         args.extend(["new-session".into(), "-A".into(), "-s".into(), session]);
     }
@@ -531,7 +532,7 @@ mod tests {
     fn tc_v_imported_default_session_attaches_without_detaching_or_creating() {
         let a = build_local_control_mode_args("work", "tmux", "default").unwrap();
         assert_eq!(a, [
-            "-CC", "-L", "default", "attach-session", "-t", "work", ";",
+            "-CC", "-L", "default", "attach-session", "-t", "=work", ";",
             "set-option", "-g", "focus-events", "on",
         ]);
         assert!(!a.iter().any(|arg| arg == "-D" || arg == "new-session"),
