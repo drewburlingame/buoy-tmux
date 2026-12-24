@@ -72,6 +72,65 @@ describe('Tauri UI: load and refresh servers', () => {
     assert.deepEqual(await js('window.__errs'), []);
   });
 
+  it('a connected row marked missing and then restored can connect again', async () => {
+    await loadFixture(rows().slice(1, 2), {}, { serverSync: { report: syncReport({ missing: ['s2'] }) } });
+    await js(`localStorage.setItem('buoy.servers.v1', JSON.stringify([{ kind: 'ssh', host: 'me@box' }]))`);
+    const created = () => js(`window.__invocations.filter(([n]) => n === 'create_session').length`);
+    await $('.session[data-id="s2"] .name').click();
+    await browser.waitUntil(async () => (await created()) === 1);
+    await $('#refresh-servers').click();
+    await browser.waitUntil(async () => js(`document.querySelector('.session[data-id="s2"]').classList.contains('missing')
+      && !document.getElementById('refresh-servers').disabled`));
+    // The host has it again: the next sync restores the row.
+    await js(`window.__BUOY_UI_TEST__.fixture.backend.serverSync.report = ${JSON.stringify(syncReport({ restored: ['s2'] }))}`);
+    await $('#refresh-servers').click();
+    await browser.waitUntil(async () => js(`!document.querySelector('.session[data-id="s2"]').classList.contains('missing')
+      && !document.getElementById('refresh-servers').disabled`));
+    assert.equal(await created(), 1);
+    await $('.session[data-id="s2"] .name').click();
+    await browser.waitUntil(async () => (await created()) === 2);
+    assert.deepEqual(await js('window.__errs'), []);
+  });
+
+  const discovery = { tmuxPath: '/usr/bin/tmux', tmuxVersion: [3, 6],
+    sessions: [{ socketName: 'default', name: 'notes', windows: 1, attached: 0, created: 10 }] };
+  const openImportDialog = async () => {
+    await js(`document.getElementById('new').click()`);
+    await js(`document.getElementById('f-host').value = 'dev@example.test'`);
+    await $('#f-import-mode').click();
+    await $('#f-discover').click();
+    await browser.waitUntil(async () => js(`document.querySelectorAll('#tmux-discovery .discovered-session').length === 1`));
+    await js(`document.querySelector('#tmux-discovery .discovered-session').click()`);
+  };
+
+  it('a manual import blocks Refresh servers and Load all until it finishes', async () => {
+    await loadFixture([], {}, { serverSync: { report: syncReport() }, discovery, delay: { create_session: 1200 } });
+    await js(`localStorage.setItem('buoy.servers.v1', JSON.stringify([{ kind: 'ssh', host: 'me@box' }]))`);
+    await openImportDialog();
+    await js(`document.getElementById('f-ok').click()`);
+    await browser.waitUntil(async () => js(`document.getElementById('form').getAttribute('aria-busy') === 'true'`));
+    await js(`document.getElementById('refresh-servers').click()`);
+    await browser.waitUntil(async () => js(`document.getElementById('status-message').textContent.includes('already running')`));
+    assert.equal(await js(`window.__invocations.filter(([n]) => n === 'sync_server').length`), 0);
+    await browser.waitUntil(async () => js(`!document.getElementById('dialog')?.open && document.querySelectorAll('#sessions .session').length === 1`), { timeout: 8000 });
+    // Once it is done the guard is free again.
+    await js(`document.getElementById('refresh-servers').click()`);
+    await browser.waitUntil(async () => js(`window.__invocations.some(([n]) => n === 'sync_server')`));
+  });
+
+  it('a manual import refuses to start while a server sync runs', async () => {
+    await loadFixture([], {}, { serverSync: { report: syncReport() }, discovery, delay: { sync_server: 1500 } });
+    await js(`localStorage.setItem('buoy.servers.v1', JSON.stringify([{ kind: 'ssh', host: 'me@box' }]))`);
+    await js(`document.getElementById('refresh-servers').click()`);
+    await browser.waitUntil(async () => js(`window.__invocations.some(([n]) => n === 'sync_server')`));
+    await openImportDialog();
+    await js(`document.getElementById('f-ok').click()`);
+    await browser.waitUntil(async () => js(`document.getElementById('f-err').textContent.includes('already running')`));
+    assert.equal(await js(`window.__invocations.filter(([n]) => n === 'create_session').length`), 0);
+    // Let the slow sync finish so it does not hold the guard for the next spec.
+    await browser.waitUntil(async () => js(`!document.getElementById('refresh-servers').disabled`), { timeout: 8000 });
+  });
+
   it('a rejected sync changes nothing and says why', async () => {
     await loadFixture(rows(), {}, { serverSync: { report: syncReport() }, reject: { sync_server: 'Demo host unreachable' } });
     await js(`localStorage.setItem('buoy.servers.v1', JSON.stringify([{ kind: 'ssh', host: 'me@box' }]))`);

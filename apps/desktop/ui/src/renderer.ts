@@ -376,6 +376,7 @@ if (serversRefreshButton) serversRefreshButton.onclick = async () => {
         totals.restored += applied.restored; totals.orphaned += applied.orphaned;
         if (!report.maestriKnown) totals.maestriIncomplete = true;
         totals.skippedNames += report.skippedNames ?? 0;
+        totals.skippedSockets += report.skippedSockets ?? 0;
         const result = await importAdded(report, runtimeCapabilities.nativeTabs ? 'control' : 'plain');
         totals.added += result.imported; totals.failed += result.errors.length;
         for (const error of result.errors) problems.push(`${label}: ${error}`);
@@ -3111,7 +3112,6 @@ async function importSession(meta: CreateSessionMeta): Promise<string> {
     title: meta.title,
   };
   if (meta.maestriOrphan) viewMeta.maestriOrphan = true;
-  if (meta.maestriOrphan) viewMeta.maestriOrphan = true;
   const tmuxPath = res.tmuxPath || meta.tmuxPath;
   const tmuxVersion = res.tmuxVersion || meta.tmuxVersion;
   const socketName = res.socketName || meta.socketName;
@@ -3162,7 +3162,8 @@ loadAllButton?.addEventListener('click', async () => {
     const snapshot = snapshotRows(views);
     const report = await api.syncServer(transport, host);
     rememberServer(localStore(), { kind: transport, host });
-    const skipNote = report.skippedNames ? ` ${report.skippedNames} skipped: unsupported names.` : '';
+    const skipNote = (report.skippedNames ? ` ${report.skippedNames} skipped: unsupported names.` : '')
+      + (report.skippedSockets ? ` ${report.skippedSockets} other tmux servers not scanned.` : '');
     await applyServerReport(report, snapshot);
     const result = await importAdded(report, mode, (done, total) => {
       discoveryEl.className = 'on';
@@ -3229,6 +3230,7 @@ sessionForm.addEventListener('submit', async (event) => {
   const batch: Array<DiscoveredTmuxSession | undefined> = importMode ? [...selectedDiscovered.values()] : [undefined];
   // Capture single-session edits even when a caller changed the input without emitting `input`.
   if (batch.length === 1 && batch[0]) discoveryTitles.set(discoveryKey(batch[0]), titleInput.value);
+  const work = async () => {
   const controls = Array.from(sessionForm.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>(
     'input, button, select')).map(control => ({ control, disabled: control.disabled }));
   submittingSession = true;
@@ -3278,6 +3280,14 @@ sessionForm.addEventListener('submit', async (event) => {
     sessionForm.removeAttribute('aria-busy');
     for (const { control, disabled } of controls) control.disabled = disabled;
     if (importMode) updateDiscoverySelection();
+  }
+  };
+  // An import is a sync-sized operation: never alongside Refresh servers or Load all.
+  if (importMode) {
+    const outcome = await syncExclusive.run(work);
+    if (!outcome.ran) errorEl.textContent = syncBusyMessage;
+  } else {
+    await work();
   }
 });
 

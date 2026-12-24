@@ -615,6 +615,9 @@ fn create_session_inner(app: AppHandle, state: State<AppState>, meta: CreateArgs
         });
     }
 
+    // The live meta follows what was stored (the store keeps a sticky "not in Maestri" flag).
+    session_meta.maestri_orphan = persisted_meta.maestri_orphan;
+
     // A closed session no longer exists remotely. Reconstruct its windows before the normal
     // control client attaches, then clear the one-shot flag so network reconnects never repeat it.
     if persisted_meta.restore_pending {
@@ -889,21 +892,26 @@ fn session_close_inner(state: &AppState, id: String, tabs: Vec<RecoveryTabHint>)
         title: tab.title,
         last_command: tab.last_command,
     }).collect();
+    // A row the sync marked missing has no session of its own any more, and a same-named
+    // replacement may exist: archive it from the cached hints without touching tmux at all.
+    let touches_tmux = !meta.missing;
     // Publish intent before ending tmux. A discovery racing Close will not offer a half-closed
     // workspace as importable; failure is repaired back to active below.
-    let _ = write_remote_record(&meta, RemoteLifecycleState::Closing);
+    if touches_tmux { let _ = write_remote_record(&meta, RemoteLifecycleState::Closing); }
     // Stop the reconnect supervisor before killing tmux. Otherwise the remote kill can make the
     // supervisor immediately run `new-session -A` and recreate a blank session behind Close.
     if let Some(session) = state.sessions.lock().unwrap().remove(&id) { session.backend.kill(); }
     state.tunnels.close_session(&id);
-    let recovery_tabs: Vec<RecoveryTab> = match session_recovery::snapshot_and_kill(&meta, &hints) {
+    let recovery_tabs: Vec<RecoveryTab> = if !touches_tmux {
+        meta.recovery_tabs.clone()
+    } else { match session_recovery::snapshot_and_kill(&meta, &hints) {
         Ok(tabs) => tabs,
         Err(error) => {
             state.store.update_session(&id, |saved| saved.detached = true);
             let _ = write_remote_record(&meta, RemoteLifecycleState::Active);
             return Err(error);
         }
-    };
+    } };
     let archived_at = epoch_millis();
     state.store.update_session(&id, |saved| {
         saved.archived = true;
@@ -918,6 +926,7 @@ fn session_close_inner(state: &AppState, id: String, tabs: Vec<RecoveryTabHint>)
         // The tmux kill has already succeeded, so a registry failure must not turn Close into a
         // misleading local failure. The local snapshot remains recoverable and the next attach
         // will repair the shared record.
+        if !touches_tmux { return Ok(()); }
         if let Err(error) = write_remote_record(&saved, RemoteLifecycleState::Closed) {
             dlog!("remote close state sync failed for {}: {}", saved.session, error);
         }
@@ -968,7 +977,8 @@ fn session_kill_inner(state: &AppState, id: String) -> serde_json::Value {
     };
     // History deletion is local: an identically named tmux session may have been started since
     // this snapshot was archived. Never contact or kill it when deleting the saved snapshot.
-    let meta = if saved.as_ref().is_some_and(|s| s.archived) { None } else { meta.or(saved.clone()) };
+    // Likewise a missing row: its session is gone and a same-named replacement must survive.
+    let meta = if saved.as_ref().is_some_and(|s| s.archived || s.missing) { None } else { meta.or(saved.clone()) };
     state.tunnels.forget_session(&id);   // kill removes the session -> forget its persisted ports
 
     let mut killed_remote = false;
@@ -994,7 +1004,7 @@ fn session_kill_inner(state: &AppState, id: String) -> serde_json::Value {
         }
     }
     state.store.update(|list| list.retain(|s| s.id != id));
-    if let Some(saved) = saved {
+    if let Some(saved) = saved.filter(|saved| !saved.missing) {
         if let Err(error) = write_remote_record(&saved, RemoteLifecycleState::Deleted) {
             dlog!("remote delete state sync failed for {}: {}", saved.session, error);
         }
@@ -1631,6 +1641,42 @@ mod tests {
         assert_eq!(session_kill_inner(&state, "missing".into())["killedRemote"], false);
         assert!(state.store.load().is_empty());
         assert!(!marker.exists(), "deleting History must never contact tmux");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_or_deleting_a_missing_row_never_contacts_tmux() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("buoy-missing-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = AppState {
+            lifecycle: Mutex::new(HashMap::new()), sessions: Mutex::new(HashMap::new()),
+            store: SessionStore::new(root.join("sessions.json")),
+            tunnels: tunnel::TunnelRegistry::with_store(root.join("tunnels.json")),
+            hosts: host_history::HostHistory::load(root.join("hosts.json")),
+            config: Mutex::new(AppConfig::default()), previews: html_preview::PreviewStore::default(),
+        };
+        // A same-named replacement may exist: any tmux call here could snapshot or kill it.
+        let marker = root.join("contacted-tmux");
+        let binary = root.join("tmux");
+        std::fs::write(&binary, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let row = |id: &str| -> SessionMeta { serde_json::from_value(json!({
+            "id": id, "host": "", "session": "work", "transport": "local", "mode": "control",
+            "tmuxPath": binary.to_string_lossy(), "missing": true, "socketName": "default",
+            "recoveryTabs": [{ "window": "@0", "title": "shell", "cwd": "/tmp", "lastCommand": "" }],
+        })).unwrap() };
+        state.store.update(|saved| { saved.push(row("closed")); saved.push(row("killed")); });
+        session_close_inner(&state, "closed".into(), vec![]).unwrap();
+        assert!(!marker.exists(), "closing a missing row must not contact tmux");
+        let archived = state.store.load().into_iter().find(|saved| saved.id == "closed").unwrap();
+        assert!(archived.archived && archived.restore_pending && !archived.missing);
+        assert_eq!(archived.recovery_tabs[0].cwd, "/tmp");
+        assert_eq!(session_kill_inner(&state, "killed".into())["killedRemote"], false);
+        assert!(!marker.exists(), "deleting a missing row must not contact tmux");
+        assert!(state.store.load().into_iter().all(|saved| saved.id != "killed"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

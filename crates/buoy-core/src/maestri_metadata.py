@@ -105,9 +105,9 @@ def collect_full():
             break
         try:
             raw, size = read_workspace(folder / "workspace.json", TOTAL_CAP - total)
-        except FileNotFoundError:
-            continue
         except OSError:
+            # Gone between enumeration and reading (FileNotFoundError included): what it held is
+            # unknown, so the listing cannot say a terminal is absent.
             complete = False
             continue
         total += size
@@ -140,8 +140,14 @@ def collect_full():
                 if isinstance(floor, dict):
                     levels.append((clean(floor.get("name")) or "Unnamed floor",
                                    floor.get("nodes", [])))
+                else:
+                    complete = False
+        else:
+            complete = False
         for floor, nodes in levels:
             if not isinstance(nodes, list):
+                # Terminals may hide in what we cannot read.
+                complete = False
                 continue
             stack = [(node, 0) for node in nodes[:NODE_CAP]]
             while stack and visited < NODE_CAP:

@@ -291,6 +291,36 @@ pub fn validate_socket_name(value: &str) -> Result<(), String> {
 /// identity so either client can discover and reattach to a session created by the other. The
 /// version tag prevents an upgraded tmux client from talking to an incompatible older server.
 /// Control mode keeps one server per session; plain mode shares one server per tmux version.
+/// The exact shapes of the tmux sockets Buoy creates: `dtcc<tag>-<session>` (control),
+/// `dtapp<tag>` (plain) with `<tag>` empty or `<major>-<minor>`, and the legacy `buoy-mobile-<name>`.
+/// Discovery lists `default` and these only: any other socket belongs to an independent tmux
+/// server that Buoy must not scan, and attaching to it would overwrite its settings.
+/// One definition for both sides: the discovery shell script greps with this ERE and Rust calls
+/// `is_buoy_socket`; a test keeps the two in step.
+pub const BUOY_SOCKET_ERE: &str =
+    "^(dtcc([0-9]+-[0-9]+)?-[A-Za-z0-9_-]+|dtapp([0-9]+-[0-9]+)?|buoy-mobile-[A-Za-z0-9_-]+)$";
+
+pub fn is_buoy_socket(name: &str) -> bool {
+    // Strip an optional `<major>-<minor>` tag; what follows decides the shape.
+    let tag_len = |rest: &str| {
+        let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
+        let major = digits(rest);
+        match rest[major..].strip_prefix('-') {
+            Some(minor) if major > 0 && digits(minor) > 0 => major + 1 + digits(minor),
+            _ => 0,
+        }
+    };
+    let word = |text: &str| !text.is_empty()
+        && text.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
+    name.len() <= 64 && if let Some(rest) = name.strip_prefix("dtcc") {
+        rest[tag_len(rest)..].strip_prefix('-').is_some_and(word)
+    } else if let Some(rest) = name.strip_prefix("dtapp") {
+        rest[tag_len(rest)..].is_empty()
+    } else {
+        name.strip_prefix("buoy-mobile-").is_some_and(word)
+    }
+}
+
 pub fn tmux_socket_name(mode: &str, version: Option<(u32, u32)>, session: &str) -> String {
     let tag = version
         .map(|(major, minor)| format!("{major}-{minor}"))
@@ -432,6 +462,35 @@ mod tests {
         assert!(validate_socket_name("default").is_ok());
         assert!(validate_socket_name("buoy-mobile_dt-1").is_ok());
         assert!(validate_socket_name("bad;command").is_err());
+    }
+
+    const BUOY_SOCKETS: [&str; 8] = ["dtcc3-7-dt-x", "dtcc-dt-x", "dtcc10-12-a_b", "dtapp3-7", "dtapp",
+        "buoy-mobile-x", "buoy-mobile-dt-1", "dtapp12-3"];
+    const NOT_BUOY_SOCKETS: [&str; 16] = ["default", "dtapp-team", "dtccX", "dtcc", "dtcc3-7", "dtapp3",
+        "dtapp3-7-x", "dtappX", "xdtapp3-7", "buoy-mobile", "buoy-mobile_dt-1", "other", "", "dtcc.x",
+        "dtapp3-7\n", "dtcc1-2x"];
+
+    #[test]
+    fn only_the_exact_buoy_socket_shapes_are_buoys() {
+        for name in BUOY_SOCKETS { assert!(is_buoy_socket(name), "{name}"); }
+        for name in NOT_BUOY_SOCKETS { assert!(!is_buoy_socket(name), "{name:?}"); }
+        for version in [None, Some((3, 7)), Some((10, 2))] {
+            for mode in ["control", "plain"] {
+                let name = tmux_socket_name(mode, version, "dt-x");
+                assert!(is_buoy_socket(&name), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_rust_predicate_and_the_script_pattern_agree() {
+        use std::io::Write;
+        for name in BUOY_SOCKETS.iter().chain(NOT_BUOY_SOCKETS.iter()).filter(|name| !name.contains('\n')) {
+            let mut grep = std::process::Command::new("grep").args(["-Eq", BUOY_SOCKET_ERE])
+                .stdin(std::process::Stdio::piped()).spawn().unwrap();
+            grep.stdin.take().unwrap().write_all(name.as_bytes()).unwrap();
+            assert_eq!(grep.wait().unwrap().success(), is_buoy_socket(name), "{name:?}");
+        }
     }
 
     #[test]

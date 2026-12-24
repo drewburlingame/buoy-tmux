@@ -107,6 +107,32 @@ class MetadataTests(unittest.TestCase):
         self.write(document(), 2)
         self.assertEqual(len(collector.collect()), 2)
 
+    def test_a_workspace_that_vanishes_before_it_is_read_is_incomplete(self):
+        self.write(document())
+        # Enumerated as a workspace folder, but its workspace.json is gone by the time it is read.
+        (self.root / "10000000-0000-0000-0000-000000000002").mkdir()
+        records, ambiguous, complete = collector.collect_full()
+        self.assertEqual(len(records), 2)
+        self.assertFalse(complete)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            collector.main()
+        frame = json.loads(base64.b64decode(output.getvalue().split("\t")[1]))
+        self.assertFalse(frame["complete"])
+
+    def test_malformed_nodes_make_the_listing_incomplete(self):
+        for bad in (document(nodes="oops"), document(nodes={"a": 1}),
+                    document(floors=[{"name": "Jira", "nodes": "oops"}]),
+                    document(floors="oops")):
+            with self.subTest(bad=bad):
+                self.write(bad)
+                records, _, complete = collector.collect_full()
+                self.assertFalse(complete)
+                self.write(document(), 1)
+
+    def test_a_wellformed_workspace_stays_complete(self):
+        self.write(document(floors=[{"name": "Jira", "nodes": []}]))
+        self.assertTrue(collector.collect_full()[2])
+
     def test_missing_and_unsupported_metadata_falls_back(self):
         self.assertEqual(collector.collect(), [])
         bad = document()

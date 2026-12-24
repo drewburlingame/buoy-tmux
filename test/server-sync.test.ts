@@ -65,6 +65,26 @@ test('applySyncReport retitles, marks missing, restores and orphans', () => {
   assert.equal(rows.get('4')!.meta.maestriOrphan, true);
 });
 
+test('a row marked missing forgets its backend so a later restore can connect again', () => {
+  const rows = new Map<string, RowRef>([
+    ['1', { meta: meta('1'), started: true, state: 'connected', inputReady: true }],
+    ['2', { meta: meta('2'), started: true, state: 'connected', inputReady: true }],
+  ]);
+  const snap = snapshotRows(rows);
+  applySyncReport(report({ missing: ['1'] }), rows, snap);
+  const gone = rows.get('1')!;
+  assert.equal(gone.started, false);
+  assert.notEqual(gone.state, 'connected');
+  assert.equal(gone.inputReady, false);
+  // A row not reported missing keeps its live connection.
+  assert.deepEqual([rows.get('2')!.started, rows.get('2')!.state], [true, 'connected']);
+  // Restored again: the flag clears and nothing says it is still connected.
+  applySyncReport(report({ restored: ['1'] }), rows, snapshotRows(rows));
+  assert.equal(rows.get('1')!.meta.missing, undefined);
+  assert.equal(blocksAttach(rows.get('1')!.meta), false);
+  assert.equal(rows.get('1')!.started, false);
+});
+
 test('applySyncReport skips a retitle when the row changed or is being renamed', () => {
   const patch = { id: '1', previousTitle: 'W / F / 1', title: 'W / G / 1' };
   const renaming = rowsOf(meta('1'));
@@ -110,6 +130,23 @@ test('alreadyImported ignores archived rows, so a re-created session is added ag
   assert.equal(alreadyImported([meta('1', { archived: true }), meta('1b', { session: 's-1' })], server, add), true);
 });
 
+test('a replacement session is imported: the old row is missing and has another created time', () => {
+  const server = { kind: 'ssh' as const, host: 'me@box' };
+  const old = meta('1', { session: 'work', tmuxCreatedAt: 100 });
+  const rows = rowsOf(old);
+  // Rust reported work@100 missing and work@200 added.
+  const sync = report({ missing: ['1'], added: [{ socketName: 'default', name: 'work', created: 200, windows: 1, title: 'work', maestriOrphan: false }] });
+  applySyncReport(sync, rows, snapshotRows(rows));
+  const add = sync.added[0]!;
+  assert.equal(alreadyImported([old], server, add), false);
+  // Even a row not (yet) marked missing is a different session when both created times are known.
+  assert.equal(alreadyImported([meta('2', { session: 'work', tmuxCreatedAt: 100 })], server, add), false);
+  // The same instance, or an unknown time on either side, still counts as imported.
+  assert.equal(alreadyImported([meta('2', { session: 'work', tmuxCreatedAt: 200 })], server, add), true);
+  assert.equal(alreadyImported([meta('2', { session: 'work' })], server, add), true);
+  assert.equal(alreadyImported([meta('2', { session: 'work', tmuxCreatedAt: 100 })], server, { ...add, created: 0 }), true);
+});
+
 test('only one sync operation runs at a time and the guard is released afterwards, even on failure', async () => {
   const guard = createExclusive();
   let release!: () => void;
@@ -134,6 +171,14 @@ test('summarizeSync counts names it could not import', () => {
     'Servers: 0 added, 0 renamed/moved, 0 missing, 0 back, 0 not in Maestri, 3 skipped: unsupported names');
   assert.ok(summarizeSync({ ...emptyTotals(), failed: 1, skippedNames: 1, maestriIncomplete: true })
     .endsWith(', 1 failed, 1 skipped: unsupported names; Maestri list incomplete, not-in-Maestri marks skipped'));
+});
+
+test('summarizeSync counts other tmux servers it did not scan', () => {
+  assert.ok(!summarizeSync(emptyTotals()).includes('not scanned'));
+  assert.equal(summarizeSync({ ...emptyTotals(), skippedSockets: 2 }),
+    'Servers: 0 added, 0 renamed/moved, 0 missing, 0 back, 0 not in Maestri, 2 other tmux servers not scanned');
+  assert.ok(summarizeSync({ ...emptyTotals(), skippedSockets: 1, skippedNames: 1 })
+    .endsWith(', 1 skipped: unsupported names, 1 other tmux servers not scanned'));
 });
 
 test('summarizeSync says when the Maestri listing was incomplete', () => {

@@ -219,7 +219,12 @@ interface Window {
           const saved = row(patch.id);
           if (saved) saved.title = patch.title;
         }
-        for (const id of report.missing) { const saved = row(id); if (saved) saved.missing = true; }
+        for (const id of report.missing) {
+          const saved = row(id);
+          if (saved) saved.missing = true;
+          // The backend ends a missing row's connection and says so like any backend exit.
+          emit('session:exit', { id });
+        }
         for (const id of report.restored) { const saved = row(id); if (saved) delete saved.missing; }
         for (const id of report.orphaned) { const saved = row(id); if (saved) saved.maestriOrphan = true; }
         for (const id of sync.clearOrphans ?? []) { const saved = row(id); if (saved) delete saved.maestriOrphan; }

@@ -175,6 +175,20 @@ impl SessionStore {
         self.load_locked()
     }
 
+    /// Like `load`, but a file that exists and cannot be read or parsed is an error instead of an
+    /// empty store (for callers that must not act on "nothing saved" when it is really "unreadable").
+    pub fn try_load(&self) -> Result<Vec<SessionMeta>, String> {
+        let _guard = self.io.lock().unwrap();
+        match std::fs::read_to_string(&self.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(format!("could not read sessions.json: {error}")),
+            Ok(raw) => match serde_json::from_str::<Vec<SessionMeta>>(&raw) {
+                Ok(parsed) => Ok(Self::sanitize(parsed)),
+                Err(error) => Err(format!("sessions.json is unreadable or incompatible: {error}")),
+            },
+        }
+    }
+
     fn load_locked(&self) -> Vec<SessionMeta> {
         let raw = match std::fs::read_to_string(&self.path) {
             Ok(r) => r,
@@ -184,6 +198,10 @@ impl SessionStore {
             Ok(p) => p,
             Err(_) => return Vec::new(), // corrupt => empty, no throw
         };
+        Self::sanitize(parsed)
+    }
+
+    fn sanitize(parsed: Vec<SessionMeta>) -> Vec<SessionMeta> {
         let mut out: Vec<SessionMeta> = Vec::new();
         for mut e in parsed {
             if validate_session(&e.session).is_err() { continue; }

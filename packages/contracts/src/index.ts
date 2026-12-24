@@ -142,8 +142,10 @@ export interface SyncReport {
   orphaned: string[];
   unchanged: number;
   skipped: number;
-  /** Sockets and sessions left out because their names are unsupported. */
+  /** Sessions left out because their names are unsupported. */
   skippedNames?: number;
+  /** Sockets of other tmux servers that discovery does not scan. */
+  skippedSockets?: number;
   maestriKnown: boolean;
 }
 

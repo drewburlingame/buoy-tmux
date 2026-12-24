@@ -40,6 +40,16 @@ fn gte(a: (u32, u32), b: (u32, u32)) -> bool {
     if a.0 != b.0 { a.0 > b.0 } else { a.1 >= b.1 }
 }
 
+/// The ssh probe is bounded: a responsive ssh server whose shell hangs must not hold a caller
+/// (a server sync holds its one-at-a-time guard) forever.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const PROBE_CAP: usize = 64 * 1024;
+
+fn probe_stdout(command: Command, timeout: std::time::Duration) -> Option<String> {
+    let output = crate::maestri_refresh::bounded_run(command, timeout, PROBE_CAP, "tmux probe").ok()?;
+    Some(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
 /// Probe over ssh. Never errors hard — falls back to bare "tmux" so session creation isn't blocked.
 pub fn probe_tmux(raw_host: &str, base_args: &[String]) -> ProbeResult {
     let parts = match parse_host(raw_host) {
@@ -65,15 +75,9 @@ pub fn probe_tmux(raw_host: &str, base_args: &[String]) -> ProbeResult {
     args.extend(base_args.iter().cloned());
     args.extend(["--".into(), target, remote]);
 
-    let output = Command::new("ssh")
-        .args(&args)
-        .env("PATH", crate::augmented_path())
-        .output();
-
-    let stdout = match output {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
-        Err(_) => return fallback(),
-    };
+    let mut command = Command::new("ssh");
+    command.args(&args).env("PATH", crate::augmented_path());
+    let Some(stdout) = probe_stdout(command, PROBE_TIMEOUT) else { return fallback() };
 
     let mut found: Vec<(String, (u32, u32))> = Vec::new();
     for line in stdout.lines() {
@@ -158,6 +162,18 @@ mod tests {
         assert_eq!(parse_version("tmux 1.8"), Some((1, 8)));
         assert_eq!(parse_version("tmux next-3.4"), Some((3, 4)));
         assert_eq!(parse_version("garbage"), None);
+    }
+
+    #[test]
+    fn a_hanging_probe_command_is_cut_off_at_the_deadline() {
+        let mut hung = Command::new("/bin/sh");
+        hung.args(["-c", "printf '/x/tmux\ttmux 3.6\n'; sleep 4"]);
+        let start = std::time::Instant::now();
+        assert_eq!(probe_stdout(hung, std::time::Duration::from_millis(100)), None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+        let mut quick = Command::new("/bin/sh");
+        quick.args(["-c", "printf '/x/tmux\ttmux 3.6\n'"]);
+        assert_eq!(probe_stdout(quick, std::time::Duration::from_secs(2)).as_deref(), Some("/x/tmux\ttmux 3.6\n"));
     }
 
     #[test]

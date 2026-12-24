@@ -1,6 +1,6 @@
 // Pure helpers for "Load a server" / "Refresh servers": the remembered server list, duplicate
 // detection and applying a backend SyncReport to the renderer's session rows. No DOM here.
-import type { SessionMeta, SessionTransport, SyncReport } from './types.js';
+import type { SessionMeta, SessionState, SessionTransport, SyncReport } from './types.js';
 
 export const serversStorageKey = 'buoy.servers.v1';
 export interface LoadedServer { kind: SessionTransport; host: string }
@@ -42,10 +42,13 @@ export function rememberServer(storage: ServerStorage | null | undefined, server
 
 /** Does a view already hold this tmux session on this server? (A sync snapshot can race imports.) */
 export function alreadyImported(
-  metas: Iterable<SessionMeta>, server: LoadedServer, add: { socketName: string; name: string },
+  metas: Iterable<SessionMeta>, server: LoadedServer, add: { socketName: string; name: string; created?: number },
 ): boolean {
   for (const meta of metas) {
-    if (meta.archived) continue;   // Rust ignores archived rows too: a re-created session is new
+    // Rust ignores archived rows too: a re-created session is new. A missing row's session is gone.
+    if (meta.archived || meta.missing) continue;
+    // Same name but another creation time: a replacement, not the session this row holds.
+    if (add.created && meta.tmuxCreatedAt && add.created !== meta.tmuxCreatedAt) continue;
     if (meta.session === add.name && meta.socketName === add.socketName
         && meta.transport === server.kind && meta.host === server.host) return true;
   }
@@ -54,18 +57,21 @@ export function alreadyImported(
 
 export interface SyncTotals {
   added: number; renamed: number; missing: number; restored: number; orphaned: number; failed: number;
-  /** Sockets and sessions whose names Buoy cannot import. */
+  /** Sessions whose names Buoy cannot import. */
   skippedNames: number;
+  /** Sockets of other tmux servers that discovery does not scan. */
+  skippedSockets: number;
   /** Some server's Maestri listing was incomplete, so its "not in Maestri" marks were skipped. */
   maestriIncomplete: boolean;
 }
 export const emptyTotals = (): SyncTotals => (
-  { added: 0, renamed: 0, missing: 0, restored: 0, orphaned: 0, failed: 0, skippedNames: 0, maestriIncomplete: false });
+  { added: 0, renamed: 0, missing: 0, restored: 0, orphaned: 0, failed: 0, skippedNames: 0, skippedSockets: 0, maestriIncomplete: false });
 
 export function summarizeSync(t: SyncTotals): string {
   return `Servers: ${t.added} added, ${t.renamed} renamed/moved, ${t.missing} missing, ${t.restored} back, ${t.orphaned} not in Maestri`
     + (t.failed ? `, ${t.failed} failed` : '')
     + (t.skippedNames ? `, ${t.skippedNames} skipped: unsupported names` : '')
+    + (t.skippedSockets ? `, ${t.skippedSockets} other tmux servers not scanned` : '')
     + (t.maestriIncomplete ? '; Maestri list incomplete, not-in-Maestri marks skipped' : '');
 }
 
@@ -75,7 +81,10 @@ export function blocksAttach(meta: Pick<SessionMeta, 'missing' | 'restorePending
   return !!meta.missing && !meta.restorePending;
 }
 
-export interface RowRef { meta: SessionMeta; renaming?: unknown }
+/** The part of a renderer View that a sync report touches. */
+export interface RowRef {
+  meta: SessionMeta; renaming?: unknown; started?: boolean; state?: SessionState; inputReady?: boolean;
+}
 export interface RowSnapshot {
   row: RowRef; host: string; session: string; transport: string; socketName: string | undefined;
   created: number | undefined; title: string | undefined; archived: boolean | undefined; detached: boolean | undefined;
@@ -108,7 +117,12 @@ export function applySyncReport(
   }
   for (const id of report.missing) {
     const row = rows.get(id);
-    if (row) { row.meta.missing = true; missing++; }
+    if (row) {
+      row.meta.missing = true; missing++;
+      // The backend dropped this row's connection (the app's normal "backend ended" state): a
+      // later restore must be able to connect again instead of finding `started` still set.
+      row.started = false; row.state = 'idle'; row.inputReady = false;
+    }
   }
   for (const id of report.restored) {
     const row = rows.get(id);
