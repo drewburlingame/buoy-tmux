@@ -413,6 +413,10 @@ struct CreateArgs {
     /// An import of a session whose Maestri terminal no longer exists.
     #[serde(default, rename = "maestriOrphan")]
     maestri_orphan: bool,
+    /// Load all / Refresh import from a discovery snapshot: attach only if that exact session
+    /// (same `tmuxCreatedAt`) still exists, never create a blank replacement.
+    #[serde(default, rename = "expectExisting")]
+    expect_existing: bool,
 }
 
 /// A row a sync marked missing must not be attached: `new-session -A` would silently create a
@@ -537,6 +541,11 @@ fn create_session_inner(app: AppHandle, state: State<AppState>, meta: CreateArgs
         .or_else(|| previous_meta.as_ref().and_then(|s| s.socket_name.clone()));
     let effective_socket = socket_name.clone()
         .unwrap_or_else(|| tmux_socket::socket_name(mode, tmux_version, &session));
+    if meta.expect_existing {
+        let found = tmux_discovery::session_created_now(
+            session_transport, &meta.host, &tmux_path, &effective_socket, &session)?;
+        tmux_discovery::check_expected_session(found, meta.tmux_created_at)?;
+    }
     let recovery_windows = previous_meta.as_ref()
         .map(|s| s.recovery_windows.clone()).unwrap_or_default();
 

@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import {
   alreadyImported, applySyncReport, mirrorSyncFlags, readServers, rememberServer, serversStorageKey,
-  snapshotRows, summarizeSync, emptyTotals, blocksAttach, type RowRef,
+  snapshotRows, summarizeSync, createExclusive, emptyTotals, blocksAttach, type RowRef,
 } from '../apps/desktop/ui/src/server-sync.js';
 import type { SessionMeta, SyncReport } from '../apps/desktop/ui/src/types.js';
 
@@ -81,18 +81,59 @@ test('applySyncReport skips a retitle when the row changed or is being renamed',
   assert.equal(applySyncReport(report({ retitled: [patch] }), new Map(), s3).renamed, 0);
 });
 
-test('mirrorSyncFlags copies cleared flags but never titles', () => {
-  const rows = rowsOf(meta('1', { maestriOrphan: true }), meta('2', { missing: true, title: 'mine' }));
-  mirrorSyncFlags(rows, [meta('1'), meta('2', { missing: true, title: 'other' }), meta('9', { maestriOrphan: true })]);
+test('mirrorSyncFlags copies cleared flags and the saved title, but not onto a row being renamed', () => {
+  const rows = rowsOf(meta('1', { maestriOrphan: true }), meta('2', { missing: true, title: 'mine' }),
+    meta('3', { title: 'typing' }));
+  rows.get('3')!.renaming = true;
+  mirrorSyncFlags(rows, [meta('1'), meta('2', { missing: true, title: 'other' }), meta('3', { title: 'saved' }),
+    meta('9', { maestriOrphan: true })]);
   assert.equal(rows.get('1')!.meta.maestriOrphan, undefined);
   assert.equal(rows.get('2')!.meta.missing, true);
-  assert.equal(rows.get('2')!.meta.title, 'mine');
+  assert.equal(rows.get('2')!.meta.title, 'other');
+  assert.equal(rows.get('3')!.meta.title, 'typing');
+});
+
+test('mirrorSyncFlags picks up a title the report skipped while the rename editor was open', () => {
+  const rows = rowsOf(meta('1', { title: 'W / F / 1' }));
+  rows.get('1')!.renaming = true;
+  mirrorSyncFlags(rows, [meta('1', { title: 'W / G / 1' })]);
+  assert.equal(rows.get('1')!.meta.title, 'W / F / 1');
+  rows.get('1')!.renaming = false;
+  mirrorSyncFlags(rows, [meta('1', { title: 'W / G / 1' })]);
+  assert.equal(rows.get('1')!.meta.title, 'W / G / 1');
+});
+
+test('alreadyImported ignores archived rows, so a re-created session is added again', () => {
+  const server = { kind: 'ssh' as const, host: 'me@box' };
+  const add = { socketName: 'default', name: 's-1' };
+  assert.equal(alreadyImported([meta('1', { archived: true })], server, add), false);
+  assert.equal(alreadyImported([meta('1', { archived: true }), meta('1b', { session: 's-1' })], server, add), true);
+});
+
+test('only one sync operation runs at a time and the guard is released afterwards, even on failure', async () => {
+  const guard = createExclusive();
+  let release!: () => void;
+  const first = guard.run(() => new Promise<string>(resolve => { release = () => resolve('done'); }));
+  const second = await guard.run(async () => 'second');
+  assert.deepEqual(second, { ran: false });
+  release();
+  assert.deepEqual(await first, { ran: true, value: 'done' });
+  await assert.rejects(guard.run(async () => { throw new Error('boom'); }), /boom/);
+  assert.deepEqual(await guard.run(async () => 'again'), { ran: true, value: 'again' });
 });
 
 test('summarizeSync words the totals and only mentions failures when there are some', () => {
   assert.equal(summarizeSync({ ...emptyTotals(), added: 2, renamed: 1, missing: 3, restored: 4, orphaned: 5 }),
     'Servers: 2 added, 1 renamed/moved, 3 missing, 4 back, 5 not in Maestri');
   assert.ok(summarizeSync({ ...emptyTotals(), failed: 1 }).endsWith(', 1 failed'));
+});
+
+test('summarizeSync counts names it could not import', () => {
+  assert.ok(!summarizeSync(emptyTotals()).includes('skipped'));
+  assert.equal(summarizeSync({ ...emptyTotals(), skippedNames: 3 }),
+    'Servers: 0 added, 0 renamed/moved, 0 missing, 0 back, 0 not in Maestri, 3 skipped: unsupported names');
+  assert.ok(summarizeSync({ ...emptyTotals(), failed: 1, skippedNames: 1, maestriIncomplete: true })
+    .endsWith(', 1 failed, 1 skipped: unsupported names; Maestri list incomplete, not-in-Maestri marks skipped'));
 });
 
 test('summarizeSync says when the Maestri listing was incomplete', () => {

@@ -259,6 +259,37 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn host_script_reports_an_unnamed_terminal_as_unknown_not_missing() {
+        if !std::process::Command::new("python3")
+            .args(["-I", "-c", "import json"])
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            eprintln!("SKIP: optional host Python is unavailable");
+            return;
+        }
+        let other = "cccccccc111122223333dddddddddddd";
+        let home = std::env::temp_dir().join(format!("buoy-maestri-unnamed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let folder = home.join(".maestri/workspaces/10000000-0000-0000-0000-000000000001");
+        std::fs::create_dir_all(&folder).unwrap();
+        let terminal = |id: &str, name: &str| json!({"id": id, "content": {"terminal": {"_0": {
+            "id": id, "name": name}}}});
+        std::fs::write(folder.join("workspace.json"), serde_json::to_vec(&json!({
+            "schemaVersion": 2, "type": "workspace", "payload": {
+                "name": "Project", "floors": [], "nodes": [terminal(ID, ""), terminal(other, "worker")]}
+        })).unwrap()).unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &maestri_metadata_script()]).env("HOME", &home).output().unwrap();
+        let labels = parse_maestri_metadata(&output.stdout);
+        assert!(labels.is_authoritative());
+        assert_eq!(maestri_status(&labels, "default", &format!("maestri-{ID}")), MaestriStatus::Unknown);
+        assert!(matches!(maestri_status(&labels, "default", &format!("maestri-{other}")), MaestriStatus::Labeled(_)));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn host_script_with_no_terminals_is_an_authoritative_empty_listing() {
         if !std::process::Command::new("python3")
             .args(["-I", "-c", "import json"])

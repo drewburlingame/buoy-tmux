@@ -21,7 +21,7 @@ import { trackCommandText } from './terminalInput.js';
 import { buildSidebarTree, installSidebarResize, readSidebarPreferences, reorderSidebarSiblings, saveSidebarPreferences, sidebarPath } from './sidebar.js';
 import type { SidebarNode } from './sidebar.js';
 import {
-  alreadyImported, applySyncReport, blocksAttach, emptyTotals, mirrorSyncFlags, readServers, rememberServer, snapshotRows, summarizeSync,
+  alreadyImported, applySyncReport, blocksAttach, createExclusive, emptyTotals, mirrorSyncFlags, readServers, rememberServer, snapshotRows, summarizeSync,
 } from './server-sync.js';
 import type { RowSnapshot } from './server-sync.js';
 import { createFileViewerTab } from './fileViewerTab.js';
@@ -297,6 +297,8 @@ function addedMeta(report: SyncReport, add: SyncAdd, mode: 'control' | 'plain'):
   const meta: CreateSessionMeta = {
     kind: report.kind === 'local' ? 'local' : 'remote', transport: report.kind, mode,
     title: add.title || add.name, host: report.host, session: add.name, socketName: add.socketName,
+    // The snapshot may be stale by the time this import runs: never create a blank replacement.
+    expectExisting: true,
   };
   if (add.created) meta.tmuxCreatedAt = add.created;
   if (add.maestriOrphan) meta.maestriOrphan = true;
@@ -321,6 +323,8 @@ async function importAdded(report: SyncReport, mode: 'control' | 'plain', progre
   const errors: string[] = [];
   for (const add of todo) {
     progress?.(imported + errors.length + 1, todo.length);
+    // Another import may have added it since the list was filtered.
+    if (alreadyImported([...views.values()].map(v => v.meta), server, add)) continue;
     try { lastId = await importSession(addedMeta(report, add, mode)); imported++; }
     catch (error) { errors.push(errorMessage(error) || 'unknown error'); }
     renderSidebar();
@@ -328,6 +332,10 @@ async function importAdded(report: SyncReport, mode: 'control' | 'plain', progre
   return { imported, lastId, errors, total: todo.length };
 }
 
+// Refresh servers and Load all each sync and then import; only one may run at a time or both
+// would import the same session.
+const syncExclusive = createExclusive();
+const syncBusyMessage = 'Another server sync is already running.';
 const serversRefreshButton = document.getElementById('refresh-servers') as HTMLButtonElement | null;
 let serversRefreshPending = false;
 function updateServersRefreshButton(): void {
@@ -351,6 +359,7 @@ if (serversRefreshButton) serversRefreshButton.onclick = async () => {
     showToast(message);
     return;
   }
+  const outcome = await syncExclusive.run(async () => {
   serversRefreshPending = true;
   updateServersRefreshButton();
   const totals = emptyTotals();
@@ -366,6 +375,7 @@ if (serversRefreshButton) serversRefreshButton.onclick = async () => {
         totals.renamed += applied.renamed; totals.missing += applied.missing;
         totals.restored += applied.restored; totals.orphaned += applied.orphaned;
         if (!report.maestriKnown) totals.maestriIncomplete = true;
+        totals.skippedNames += report.skippedNames ?? 0;
         const result = await importAdded(report, runtimeCapabilities.nativeTabs ? 'control' : 'plain');
         totals.added += result.imported; totals.failed += result.errors.length;
         for (const error of result.errors) problems.push(`${label}: ${error}`);
@@ -381,6 +391,11 @@ if (serversRefreshButton) serversRefreshButton.onclick = async () => {
   } finally {
     serversRefreshPending = false;
     updateServersRefreshButton();
+  }
+  });
+  if (!outcome.ran) {
+    setStatus(syncBusyMessage);
+    showToast(syncBusyMessage);
   }
 };
 
@@ -2175,6 +2190,9 @@ async function commitRename(id: string, save: boolean): Promise<void> {
   if (save && next && next !== current) {
     const res = await api.rename(id, next);
     if (res && res.ok) { v.meta.title = res.title; renderSidebar(); }
+  } else {
+    // Nothing was saved: take any title a sync saved while the editor was open (it skipped this row).
+    try { mirrorSyncFlags(views, await api.listSessions()); renderSidebar(); } catch { /* keep the shown title */ }
   }
 }
 
@@ -3111,8 +3129,10 @@ async function importSession(meta: CreateSessionMeta): Promise<string> {
   return res.id;
 }
 
-const loadAllButton = requiredElement<HTMLButtonElement>('f-load-all');
+// Absent from the mobile shell, which has no Load all.
+const loadAllButton = document.getElementById('f-load-all') as HTMLButtonElement | null;
 function updateLoadAllButton(): void {
+  if (!loadAllButton) return;
   loadAllButton.hidden = runtimeCapabilities.platform !== 'desktop';
   setIcon(loadAllButton, 'download', 'Load all sessions on this server');
   const caption = document.createElement('span');
@@ -3120,7 +3140,7 @@ function updateLoadAllButton(): void {
   loadAllButton.append(caption);
 }
 updateLoadAllButton();
-loadAllButton.addEventListener('click', async () => {
+loadAllButton?.addEventListener('click', async () => {
   if (submittingSession) return;
   const kind = fKind.value === 'local' ? 'local' : 'remote';
   const host = kind === 'local' ? '' : fHost.value.trim();
@@ -3132,6 +3152,7 @@ loadAllButton.addEventListener('click', async () => {
   errorEl.textContent = '';
   const transport = kind === 'local' ? 'local' : 'ssh';
   const mode = runtimeCapabilities.nativeTabs && fControl.classList.contains('on') ? 'control' : 'plain';
+  const outcome = await syncExclusive.run(async () => {
   const controls = Array.from(sessionForm.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>(
     'input, button, select')).map(control => ({ control, disabled: control.disabled }));
   submittingSession = true;
@@ -3141,6 +3162,7 @@ loadAllButton.addEventListener('click', async () => {
     const snapshot = snapshotRows(views);
     const report = await api.syncServer(transport, host);
     rememberServer(localStore(), { kind: transport, host });
+    const skipNote = report.skippedNames ? ` ${report.skippedNames} skipped: unsupported names.` : '';
     await applyServerReport(report, snapshot);
     const result = await importAdded(report, mode, (done, total) => {
       discoveryEl.className = 'on';
@@ -3151,8 +3173,13 @@ loadAllButton.addEventListener('click', async () => {
       return;
     }
     dialog.close('ok');
-    if (result.lastId) void mount(result.lastId);
-    else { setStatus('No new sessions to load.'); showToast('No new sessions to load. Server remembered for Refresh servers.'); }
+    if (result.lastId) {
+      void mount(result.lastId);
+      if (skipNote) { setStatus(`Loaded ${result.imported}.${skipNote}`); showToast(`Loaded ${result.imported}.${skipNote}`); }
+    } else {
+      setStatus('No new sessions to load.' + skipNote);
+      showToast('No new sessions to load.' + skipNote + ' Server remembered for Refresh servers.');
+    }
   } catch (err) {
     errorEl.textContent = 'Could not load server: ' + (errorMessage(err) || 'unknown error');
   } finally {
@@ -3161,6 +3188,8 @@ loadAllButton.addEventListener('click', async () => {
     for (const { control, disabled } of controls) control.disabled = disabled;
     if (importMode) updateDiscoverySelection();
   }
+  });
+  if (!outcome.ran) errorEl.textContent = syncBusyMessage;
 });
 
 sessionForm.addEventListener('submit', async (event) => {

@@ -64,6 +64,8 @@ pub struct SyncReport {
     pub orphaned: Vec<String>,
     pub unchanged: usize,
     pub skipped: usize,
+    /// Sockets and sessions left out because their names fail validation.
+    pub skipped_names: usize,
     pub maestri_known: bool,
 }
 
@@ -75,7 +77,7 @@ fn in_scope(row: &SessionMeta, transport: &str, host: &str) -> bool {
             "ssh" => row.transport == "ssh" && row.host == host,
             _ => false,
         }
-        && row.socket_name.as_deref().is_some_and(tmux_discovery::is_scanned_socket)
+        && tmux_discovery::is_scanned_socket(&crate::session_socket(row))
 }
 
 pub fn plan_sync(
@@ -93,12 +95,20 @@ pub fn plan_sync(
     let mut plan = SyncPlan::default();
     let mut known = BTreeSet::new();
     for row in rows.iter().filter(|row| in_scope(row, transport, host)) {
-        let socket = row.socket_name.as_deref().unwrap_or_default();
-        known.insert((socket, row.session.as_str()));
+        // A legacy row with no stored socket lives where its lifecycle derives it.
+        let socket = crate::session_socket(row);
+        let socket = socket.as_str();
+        // A same-named session created at another time is a replacement, not this row's session.
+        // Buoy's own sockets are exempt: its reconnect re-creates them without refreshing the time.
+        let buoy_owned = ["dtcc", "dtapp", "buoy-mobile"].iter().any(|prefix| socket.starts_with(prefix));
+        let found = live.get(&(socket, row.session.as_str())).filter(|session| {
+            buoy_owned || row.tmux_created_at.map_or(true, |created| created == session.created)
+        });
+        if found.is_some() { known.insert((socket.to_string(), row.session.clone())); }
         let mut change = RowChange {
             id: row.id.clone(), title: None, missing: None, maestri_orphan: None,
         };
-        if live.contains_key(&(socket, row.session.as_str())) {
+        if found.is_some() {
             if row.missing { change.missing = Some(false); }
             let orphan = match buoy_core::maestri_status(labels, socket, &row.session) {
                 MaestriStatus::Labeled(title) => {
@@ -122,7 +132,7 @@ pub fn plan_sync(
         }
     }
     for (key, session) in &live {
-        if known.contains(key) { continue; }
+        if known.contains(&(key.0.to_string(), key.1.to_string())) { continue; }
         let status = buoy_core::maestri_status(labels, key.0, key.1);
         let title = match &status {
             MaestriStatus::Labeled(title) => title.clone(),
@@ -182,6 +192,22 @@ fn apply_plan(
     applied
 }
 
+/// Take out the running backends of rows this sync just marked missing: a reconnect supervisor
+/// left running would retry `new-session -A` and recreate the session behind the missing badge.
+/// The caller stops them like Detach does (the client goes away, tmux is never touched).
+fn take_missing_backends<T>(
+    running: &mut std::collections::HashMap<String, T>, applied: &[RowChange],
+    unchanged_since_snapshot: impl Fn(&str, &T) -> bool,
+) -> Vec<T> {
+    let mut taken = Vec::new();
+    for change in applied.iter().filter(|change| change.missing == Some(true)) {
+        if running.get(&change.id).is_some_and(|session| unchanged_since_snapshot(&change.id, session)) {
+            taken.extend(running.remove(&change.id));
+        }
+    }
+    taken
+}
+
 #[tauri::command]
 pub async fn sync_server(app: AppHandle, kind: String, host: String) -> Result<SyncReport, String> {
     let (transport, host) = match kind.as_str() {
@@ -207,7 +233,8 @@ pub async fn sync_server(app: AppHandle, kind: String, host: String) -> Result<S
         let mut report = SyncReport {
             kind: kind.clone(), host: host.clone(), tmux_path: result.tmux_path,
             tmux_version: result.tmux_version, added: plan.added.clone(),
-            unchanged: plan.unchanged, maestri_known: labels.is_authoritative(),
+            unchanged: plan.unchanged, skipped_names: result.skipped_names,
+            maestri_known: labels.is_authoritative(),
             ..SyncReport::default()
         };
         // Same per-session locks as the lifecycle commands, in sorted order to avoid cycles.
@@ -217,12 +244,19 @@ pub async fn sync_server(app: AppHandle, kind: String, host: String) -> Result<S
         let _guards: Vec<_> = locks.iter().map(|lock| lock.lock().unwrap()).collect();
         let applied = state.store.try_update(|current| apply_plan(current, &snapshot, &plan, &mut report))?;
         let mut running = state.sessions.lock().unwrap();
+        let unchanged = |id: &str, session: &crate::Session| snapshot.iter()
+            .any(|original| original.id == id && same_snapshot(&session.meta, original));
+        // Before set_fields: that makes the live meta differ from the snapshot.
+        let stopped = take_missing_backends(&mut running, &applied, unchanged);
         for change in &applied {
             if let Some(session) = running.get_mut(&change.id) {
-                if snapshot.iter().any(|original| original.id == change.id && same_snapshot(&session.meta, original)) {
-                    set_fields(&mut session.meta, change);
-                }
+                if unchanged(&change.id, session) { set_fields(&mut session.meta, change); }
             }
+        }
+        drop(running);
+        for session in &stopped {
+            session.backend.kill();
+            state.tunnels.close_session(&session.meta.id);
         }
         Ok(report)
     }).await.map_err(|_| "Server refresh task failed.".to_string())?
@@ -252,6 +286,9 @@ mod tests {
             state: "active", title: None, recovery_tabs: vec![],
         }
     }
+    fn live_at(socket: &str, name: &str, created: u64) -> DiscoveredSession {
+        DiscoveredSession { created, ..live(socket, name) }
+    }
     fn labels(records: &[(&str, &str, &str)], complete: bool, ambiguous: &[&str]) -> MaestriLabels {
         let terminals: Vec<_> = records.iter().map(|(id, floor, name)| serde_json::json!({
             "id": id, "workspace": "Demo", "floor": floor, "name": name})).collect();
@@ -274,13 +311,56 @@ mod tests {
             archived,
             row("no-socket", "a", None),
             row("unscanned", "a", Some("custom")),
+            row("bad-name", "a", Some("has space")),
             { let mut r = ssh(row("mosh", "a", Some("default")), "me@h"); r.transport = "mosh".into(); r },
             row("local-row", "a", Some("default")),
         ];
         let local = plan_sync(&rows, "local", "", &[], &none(), &listing(&[]));
-        assert_eq!(local.changes.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["local-row"]);
+        // A row with no stored socket uses the socket its lifecycle derives; any validly named
+        // socket is one discovery lists.
+        assert_eq!(local.changes.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["no-socket", "unscanned", "local-row"]);
         let remote = plan_sync(&rows, "ssh", "me@h", &[], &none(), &listing(&[]));
         assert_eq!(remote.changes.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["ssh-row"]);
+    }
+
+    #[test]
+    fn legacy_rows_without_a_socket_use_the_derived_socket() {
+        let mut legacy = row("legacy", "dt-x", None);
+        legacy.tmux_version = Some((3, 7));
+        let present = plan_sync(&[legacy.clone()], "local", "", &[live("dtcc3-7-dt-x", "dt-x")], &none(), &listing(&[]));
+        assert!(present.added.is_empty(), "{:?}", present.added);
+        assert!(present.changes.is_empty());
+        assert_eq!(present.unchanged, 1);
+        let gone = plan_sync(&[legacy], "local", "", &[], &none(), &listing(&[]));
+        assert_eq!(gone.changes[0].missing, Some(true));
+    }
+
+    #[test]
+    fn a_replacement_session_is_not_the_original() {
+        let mut saved = row("a", "work", Some("default"));
+        saved.tmux_created_at = Some(100);
+        let plan = plan_sync(&[saved.clone()], "local", "", &[live_at("default", "work", 200)], &none(), &listing(&[]));
+        assert_eq!(plan.changes[0].missing, Some(true));
+        assert_eq!(plan.added.len(), 1);
+        assert_eq!(plan.added[0].created, 200);
+        // The same instance still matches, and a row with no recorded time matches by name.
+        let same = plan_sync(&[saved.clone()], "local", "", &[live_at("default", "work", 100)], &none(), &listing(&[]));
+        assert!(same.changes.is_empty() && same.added.is_empty());
+        saved.tmux_created_at = None;
+        let by_name = plan_sync(&[saved], "local", "", &[live_at("default", "work", 200)], &none(), &listing(&[]));
+        assert!(by_name.changes.is_empty() && by_name.added.is_empty());
+    }
+
+    #[test]
+    fn buoy_owned_sockets_match_by_name_after_buoy_recreates_the_session() {
+        // Buoy's reconnect re-creates its own sessions without refreshing tmux_created_at.
+        for socket in ["dtcc3-7-dt-x", "dtapp3-7", "buoy-mobile-1"] {
+            let mut saved = row("a", "dt-x", Some(socket));
+            saved.tmux_created_at = Some(100);
+            let plan = plan_sync(&[saved], "local", "", &[live_at(socket, "dt-x", 200)], &none(), &listing(&[]));
+            assert!(plan.changes.is_empty() && plan.added.is_empty(), "{socket}: {plan:?}");
+        }
     }
 
     #[test]
@@ -329,7 +409,7 @@ mod tests {
         r
     }
     fn listing(failed: &[&str]) -> SocketListing {
-        SocketListing { dir_ok: true, failed: failed.iter().map(|s| s.to_string()).collect() }
+        SocketListing { dir_ok: true, failed: failed.iter().map(|s| s.to_string()).collect(), ..SocketListing::default() }
     }
 
     #[test]
@@ -453,6 +533,22 @@ mod tests {
         assert_eq!(report.missing, vec!["a"]);
         assert_eq!(report.skipped, 1);
         assert!(current[0].missing && !current[1].missing);
+    }
+
+    #[test]
+    fn a_running_backend_is_taken_out_only_when_its_row_was_marked_missing() {
+        let change = |id: &str, missing: Option<bool>| RowChange {
+            id: id.into(), title: None, missing, maestri_orphan: None };
+        let applied = [change("gone", Some(true)), change("back", Some(false)), change("same", None),
+            change("moved", Some(true))];
+        let mut running: std::collections::HashMap<String, &str> = ["gone", "back", "same", "moved", "other"]
+            .iter().map(|id| (id.to_string(), *id)).collect();
+        // `moved` changed since the snapshot, so its backend is left alone.
+        let taken = take_missing_backends(&mut running, &applied, |id, _| id != "moved");
+        assert_eq!(taken, vec!["gone"]);
+        let mut left: Vec<_> = running.keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, ["back", "moved", "other", "same"]);
     }
 
     #[test]

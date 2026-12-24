@@ -133,6 +133,14 @@ class MetadataTests(unittest.TestCase):
         self.write(document(nodes=[node("", "bad", "bad"), node("worker", "bad", "bad")]))
         self.assertEqual(collector.collect(), [])
 
+    def test_unnamed_terminal_is_ambiguous_not_absent(self):
+        other = "11111111-1111-1111-1111-111111111111"
+        self.write(document(nodes=[node("", TERMINAL, NODE), node("worker", other, other)]))
+        records, ambiguous, complete = collector.collect_full()
+        self.assertEqual([item["id"] for item in records], [other.replace("-", "")])
+        self.assertEqual(ambiguous, sorted([TERMINAL.replace("-", "").lower(), NODE.replace("-", "").lower()]))
+        self.assertTrue(complete)
+
     def test_per_file_and_total_input_caps(self):
         path = self.write(document())
         self.assertEqual(len(collector.collect()), 2)

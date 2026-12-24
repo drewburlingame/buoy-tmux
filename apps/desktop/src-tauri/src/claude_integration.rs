@@ -627,7 +627,7 @@ fn remote_tmux_script_inner(
     if socket == "default" {
         let cc = if control { " -CC" } else { "" };
         return format!(
-            "LC_ALL=C.UTF-8\nexport LC_ALL\n{recovery}exec {tmux_path}{cc} -L default attach-session -t {session} \\; set-option -g focus-events on"
+            "LC_ALL=C.UTF-8\nexport LC_ALL\n{recovery}exec {tmux_path}{cc} -L default attach-session -t '={session}' \\; set-option -g focus-events on"
         );
     }
     let wrapper_b64 = crate::validation::base64_encode(CLAUDE_WRAPPER.as_bytes());
@@ -1017,7 +1017,7 @@ mod tests {
     #[test]
     fn imported_default_server_is_not_reconfigured_or_detached() {
         let script = remote_tmux_script("/usr/bin/tmux", "default", "work", true);
-        assert!(script.contains("-CC -L default attach-session -t work"));
+        assert!(script.contains("-CC -L default attach-session -t '=work'"));
         assert!(!script.contains("new-session"));
         assert!(!script.contains(" -D"));
         assert!(!script.contains("default-command"));

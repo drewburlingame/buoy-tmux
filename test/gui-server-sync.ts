@@ -34,6 +34,9 @@ describe('Tauri UI: load and refresh servers', () => {
     assert.equal(await js(`document.querySelector('.session .sync-flag').textContent`), 'not in Maestri');
     assert.deepEqual(await js(`window.__invocations.find(([n]) => n === 'sync_server')[1]`), { kind: 'ssh', host: 'me@box' });
     assert.deepEqual(JSON.parse(await js(`localStorage.getItem('buoy.servers.v1')`)), [{ kind: 'ssh', host: 'me@box' }]);
+    // Imports from a snapshot must never create a blank replacement for a session that vanished.
+    assert.deepEqual(await js(`window.__invocations.filter(([n]) => n === 'create_session').map(([, a]) => a.meta.expectExisting)`),
+      [true, true]);
     assert.deepEqual(await js('window.__errs'), []);
   });
 

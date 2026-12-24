@@ -39,6 +39,8 @@ pub struct DiscoveryResult {
     pub sessions: Vec<DiscoveredSession>,
     #[serde(skip)]
     pub sockets: SocketListing,
+    /// Sockets and sessions left out because their names fail validation (never imported).
+    pub skipped_names: usize,
 }
 
 /// What the discovery script could actually list. Absence is only meaningful where the host was
@@ -49,6 +51,8 @@ pub struct SocketListing {
     pub dir_ok: bool,
     /// Sockets whose `list-sessions` failed: their sessions are unknown, not absent.
     pub failed: std::collections::BTreeSet<String>,
+    /// Sockets in the directory whose names fail validation and so were not listed.
+    pub skipped_sockets: usize,
 }
 
 impl SocketListing {
@@ -65,6 +69,7 @@ fn parse_socket_status(stdout: &[u8]) -> SocketListing {
         let fields: Vec<_> = line.split('\t').collect();
         match fields.as_slice() {
             ["BUOY_SOCKET_DIR", "ok"] => listing.dir_ok = true,
+            ["BUOY_SOCKET_SKIPPED"] => listing.skipped_sockets += 1,
             ["BUOY_SOCKET", socket, "fail"] if buoy_core::validate_socket_name(socket).is_ok() => {
                 listing.failed.insert((*socket).into());
             }
@@ -72,6 +77,23 @@ fn parse_socket_status(stdout: &[u8]) -> SocketListing {
         }
     }
     listing
+}
+
+/// Sessions whose row is well formed but whose name fails validation: they are not importable.
+fn count_skipped_sessions(stdout: &[u8]) -> usize {
+    String::from_utf8_lossy(stdout).lines().filter(|line| {
+        let fields: Vec<_> = line.splitn(5, '\t').collect();
+        fields.len() == 5 && fields[2..].iter().all(|field| field.parse::<u64>().is_ok())
+            && (buoy_core::validate_socket_name(fields[0]).is_err() || validate_session(fields[1]).is_err())
+    }).count()
+}
+
+/// The sync/import discovery run is bounded as a whole: a stalled ssh must not hold the sync guard.
+const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const DISCOVERY_CAP: usize = 4 * 1024 * 1024;
+
+fn bounded_discovery(command: Command, timeout: std::time::Duration) -> Result<Output, String> {
+    crate::maestri_refresh::bounded_run(command, timeout, DISCOVERY_CAP, "Server discovery")
 }
 
 fn ssh_target(raw_host: &str) -> Result<(Vec<String>, String), String> {
@@ -94,26 +116,30 @@ fn ssh_target(raw_host: &str) -> Result<(Vec<String>, String), String> {
     Ok((args, target))
 }
 
-fn remote_output(raw_host: &str, script: &str) -> Result<Output, String> {
+fn remote_command(raw_host: &str, script: &str) -> Result<Command, String> {
     let (mut args, target) = ssh_target(raw_host)?;
     args.push(target);
     args.push(format!(
         "echo {} | base64 -d | /bin/sh",
         base64_encode(script.as_bytes())
     ));
-    Command::new("ssh")
-        .args(&args)
-        .env("PATH", crate::augmented_path())
-        .output()
-        .map_err(|e| format!("could not run ssh: {e}"))
+    let mut command = Command::new("ssh");
+    command.args(&args).env("PATH", crate::augmented_path());
+    Ok(command)
+}
+
+fn remote_output(raw_host: &str, script: &str) -> Result<Output, String> {
+    remote_command(raw_host, script)?.output().map_err(|e| format!("could not run ssh: {e}"))
+}
+
+fn local_command(script: &str) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", script]).env("PATH", crate::augmented_path());
+    command
 }
 
 fn local_output(script: &str) -> Result<Output, String> {
-    Command::new("/bin/sh")
-        .args(["-c", script])
-        .env("PATH", crate::augmented_path())
-        .output()
-        .map_err(|e| format!("could not inspect tmux sockets: {e}"))
+    local_command(script).output().map_err(|e| format!("could not inspect tmux sockets: {e}"))
 }
 
 fn discovery_script(tmux_path: &str) -> String {
@@ -123,9 +149,10 @@ fn discovery_script(tmux_path: &str) -> String {
         "buoy_root=${{TMUX_TMPDIR:-/tmp}}; buoy_dir=\"$buoy_root/tmux-$(id -u)\"; \
          if [ -d \"$buoy_dir\" ] && [ -r \"$buoy_dir\" ] && [ -x \"$buoy_dir\" ]; then \
            printf 'BUOY_SOCKET_DIR\\tok\\n'; \
-           for buoy_path in \"$buoy_dir/default\" \"$buoy_dir\"/dtcc* \"$buoy_dir\"/dtapp* \"$buoy_dir\"/buoy-mobile-*; do \
+           for buoy_path in \"$buoy_dir\"/* \"$buoy_dir\"/.[!.]*; do \
              [ -S \"$buoy_path\" ] || continue; buoy_socket=${{buoy_path##*/}}; \
-             case \"$buoy_socket\" in default|dtcc*|dtapp*|buoy-mobile-*) ;; *) continue ;; esac; \
+             case \"$buoy_socket\" in *[!A-Za-z0-9_-]*) printf 'BUOY_SOCKET_SKIPPED\\n'; continue ;; esac; \
+             [ \"${{#buoy_socket}}\" -le 64 ] || {{ printf 'BUOY_SOCKET_SKIPPED\\n'; continue; }}; \
              if buoy_out=$({tmux_path} -S \"$buoy_path\" list-sessions -F \"$buoy_socket\t{LIST_FORMAT}\" 2>/dev/null); then \
                [ -z \"$buoy_out\" ] || printf '%s\\n' \"$buoy_out\"; \
                printf 'BUOY_SOCKET\\t%s\\tok\\n' \"$buoy_socket\"; \
@@ -216,9 +243,10 @@ fn merge_remote_records(sessions: &mut Vec<DiscoveredSession>, records: Vec<Remo
     sessions.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.name.cmp(&b.name)));
 }
 
-/// True for exactly the sockets `discovery_script` scans (keep the two in step).
+/// True for exactly the sockets `discovery_script` lists: every validly named socket in the
+/// tmux socket directory (keep the two in step).
 pub fn is_scanned_socket(name: &str) -> bool {
-    name == "default" || ["dtcc", "dtapp", "buoy-mobile-"].iter().any(|prefix| name.starts_with(prefix))
+    buoy_core::validate_socket_name(name).is_ok()
 }
 
 pub fn discover(transport: Transport, host: &str) -> Result<DiscoveryResult, String> {
@@ -237,17 +265,21 @@ pub fn discover_with_labels(
         probed,
     } = match transport {
         Transport::Local => probe::probe_local_tmux(),
-        Transport::Ssh => probe::probe_tmux(host, &[]),
+        // A silent peer is dropped after ~6 s instead of stalling the probe step; the script run
+        // below has its own hard deadline.
+        Transport::Ssh => probe::probe_tmux(host, &[
+            "-o".into(), "ServerAliveInterval=3".into(), "-o".into(), "ServerAliveCountMax=2".into(),
+        ]),
     };
     if !probed {
         return Err("tmux was not found on this host".into());
     }
 
     let script = discovery_script(&tmux_path);
-    let output = match transport {
-        Transport::Local => local_output(&script)?,
-        Transport::Ssh => remote_output(host, &script)?,
-    };
+    let output = bounded_discovery(match transport {
+        Transport::Local => local_command(&script),
+        Transport::Ssh => remote_command(host, &script)?,
+    }, DISCOVERY_TIMEOUT)?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if error.is_empty() {
@@ -262,6 +294,7 @@ pub fn discover_with_labels(
         buoy_core::parse_remote_state_listing(&output.stdout),
     );
     let sockets = parse_socket_status(&output.stdout);
+    let skipped_names = sockets.skipped_sockets + count_skipped_sessions(&output.stdout);
     let labels = buoy_core::parse_maestri_metadata(&output.stdout);
     merge_maestri_titles(&mut sessions, &labels);
     Ok((
@@ -270,6 +303,7 @@ pub fn discover_with_labels(
             tmux_version: version,
             sessions,
             sockets,
+            skipped_names,
         },
         labels,
     ))
@@ -301,6 +335,36 @@ pub fn write_remote_record(
     }
 }
 
+/// Read `#{session_created}` of the session with exactly this name (`=name:`; a bare name would
+/// also match a prefix such as `workshop`), retrying `tries` times 0.1 s apart.
+fn created_at_script(tmux_path: &str, socket: &str, session: &str, tries: u32) -> String {
+    format!(
+        "buoy_try=0; while [ \"$buoy_try\" -lt {tries} ]; do \
+           buoy_created=$({tmux_path} -L {socket} display-message -p -t '={session}:' '#{{session_created}}' 2>/dev/null) && break; \
+           buoy_try=$((buoy_try + 1)); sleep 0.1; \
+         done; case \"$buoy_created\" in ''|*[!0-9]*) exit 0 ;; *) printf '%s\\n' \"$buoy_created\" ;; esac"
+    )
+}
+
+/// What an import from a sync snapshot may attach to: the exact session, as it was listed.
+pub fn check_expected_session(found: Option<u64>, expected: Option<u64>) -> Result<(), String> {
+    match found {
+        Some(created) if expected.map_or(true, |expected| expected == created) => Ok(()),
+        _ => Err("session no longer exists".into()),
+    }
+}
+
+/// One exact-name lookup, no retries: is this session there right now, and when was it created?
+pub fn session_created_now(
+    transport: Transport,
+    host: &str,
+    tmux_path: &str,
+    socket: &str,
+    session: &str,
+) -> Result<Option<u64>, String> {
+    created_at(transport, host, tmux_path, socket, session, 1)
+}
+
 pub fn session_created_at(
     transport: Transport,
     host: &str,
@@ -308,17 +372,23 @@ pub fn session_created_at(
     socket: &str,
     session: &str,
 ) -> Result<Option<u64>, String> {
+    created_at(transport, host, tmux_path, socket, session, 20)
+}
+
+fn created_at(
+    transport: Transport,
+    host: &str,
+    tmux_path: &str,
+    socket: &str,
+    session: &str,
+    tries: u32,
+) -> Result<Option<u64>, String> {
     if !validation::is_safe_tmux_path(tmux_path) {
         return Err("invalid tmux path".into());
     }
     buoy_core::validate_socket_name(socket)?;
     validate_session(session).map_err(|error| error.to_string())?;
-    let script = format!(
-        "buoy_try=0; while [ \"$buoy_try\" -lt 20 ]; do \
-           buoy_created=$({tmux_path} -L {socket} display-message -p -t {session} '#{{session_created}}' 2>/dev/null) && break; \
-           buoy_try=$((buoy_try + 1)); sleep 0.1; \
-         done; case \"$buoy_created\" in ''|*[!0-9]*) exit 0 ;; *) printf '%s\\n' \"$buoy_created\" ;; esac"
-    );
+    let script = created_at_script(tmux_path, socket, session, tries);
     let output = match transport {
         Transport::Local => local_output(&script)?,
         Transport::Ssh => remote_output(host, &script)?,
@@ -447,15 +517,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scanned_sockets_match_the_discovery_script_case() {
-        for name in ["default", "dtcc", "dtcc-1", "dtapp3-7", "buoy-mobile-x"] {
+    fn scanned_sockets_are_exactly_the_validly_named_ones() {
+        for name in ["default", "dtcc", "dtcc-1", "dtapp3-7", "buoy-mobile-x", "other", "Default", "work_1"] {
             assert!(is_scanned_socket(name), "{name}");
         }
-        for name in ["", "defaults", "xdtcc", "buoy-mobile", "other", "Default"] {
+        for name in ["", "bad name", "a.b", "x;y", "$(id)", &"a".repeat(65)] {
             assert!(!is_scanned_socket(name), "{name}");
         }
-        let script = discovery_script("tmux");
-        assert!(script.contains("default|dtcc*|dtapp*|buoy-mobile-*"));
+    }
+
+    #[test]
+    fn unsupported_session_names_are_counted_not_dropped_silently() {
+        let out = b"default\tbad.name\t1\t0\t30\ndefault\tok\t1\t0\t1\nBUOY_SOCKET\tdefault\tok\n\
+                    BUOY_MAESTRI\tabc\ndefault\tworse name\t2\t1\t9\n";
+        assert_eq!(parse_sessions(out).len(), 1);
+        assert_eq!(count_skipped_sessions(out), 2);
+        assert_eq!(count_skipped_sessions(b"default\tok\t1\t0\t1\n"), 0);
+    }
+
+    #[test]
+    fn skipped_socket_lines_are_counted() {
+        let listing = parse_socket_status(b"BUOY_SOCKET_DIR\tok\nBUOY_SOCKET_SKIPPED\nBUOY_SOCKET_SKIPPED\n");
+        assert_eq!(listing.skipped_sockets, 2);
+    }
+
+    #[test]
+    fn a_stalled_discovery_command_is_killed_at_the_deadline() {
+        let mut stalled = Command::new("/bin/sh");
+        stalled.args(["-c", "sleep 4"]);
+        let start = std::time::Instant::now();
+        let result = bounded_discovery(stalled, std::time::Duration::from_millis(100));
+        assert!(result.is_err(), "a stalled command must fail");
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+        let mut quick = Command::new("/bin/sh");
+        quick.args(["-c", "printf out; printf err >&2; exit 3"]);
+        let output = bounded_discovery(quick, std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!((output.stdout.as_slice(), output.stderr.as_slice(), output.status.code()),
+            (&b"out"[..], &b"err"[..], Some(3)));
     }
 
     fn registry_record(
@@ -532,7 +630,7 @@ mod tests {
         let fake = root.join("tmux");
         std::fs::write(&fake, "#!/bin/sh\ncase \"$2\" in *dtapp9) exit 1 ;; esac\nprintf 'default\\ta\\t1\\t0\\t5\\n'\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
-        for name in ["default", "dtapp9"] {
+        for name in ["default", "dtapp9", "custom", "bad.name"] {
             std::os::unix::net::UnixListener::bind(dir.join(name)).unwrap();
         }
         let run = |tmpdir: &std::path::Path| {
@@ -544,7 +642,9 @@ mod tests {
         let stdout = run(&root);
         let listing = parse_socket_status(&stdout);
         assert!(listing.dir_ok && listing.listed("default") && !listing.listed("dtapp9"));
-        assert_eq!(parse_sessions(&stdout).len(), 1);
+        // default and custom list a session each; dtapp9 fails; `bad.name` is skipped and counted.
+        assert_eq!(parse_sessions(&stdout).len(), 2);
+        assert_eq!(listing.skipped_sockets, 1);
         let none = parse_socket_status(&run(&root.join("nowhere")));
         assert!(!none.dir_ok && !none.listed("default"));
         std::fs::remove_dir_all(&root).unwrap();
@@ -558,10 +658,41 @@ mod tests {
     #[test]
     fn discovery_covers_shared_and_legacy_client_sockets() {
         let script = discovery_script("/usr/bin/tmux");
-        assert!(script.contains("$buoy_dir/default"));
-        assert!(script.contains("$buoy_dir\"/dtcc*"));
-        assert!(script.contains("$buoy_dir\"/dtapp*"));
-        assert!(script.contains("$buoy_dir\"/buoy-mobile-*"));
+        // Every socket in the directory is considered; validation decides, not a name prefix.
+        assert!(script.contains("\"$buoy_dir\"/*"));
+        assert!(!script.contains("dtcc*"));
+    }
+
+    #[test]
+    fn an_import_from_a_snapshot_refuses_a_vanished_or_replaced_session() {
+        assert!(check_expected_session(Some(100), Some(100)).is_ok());
+        assert!(check_expected_session(Some(100), None).is_ok());
+        assert_eq!(check_expected_session(None, Some(100)).unwrap_err(), "session no longer exists");
+        assert_eq!(check_expected_session(None, None).unwrap_err(), "session no longer exists");
+        assert_eq!(check_expected_session(Some(200), Some(100)).unwrap_err(), "session no longer exists");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn created_lookup_targets_the_exact_session_name_not_a_prefix() {
+        if !Command::new("tmux").arg("-V").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("SKIP: tmux unavailable");
+            return;
+        }
+        let root = std::path::PathBuf::from(format!("/tmp/buoy-exact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let tmux = |args: &[&str]| Command::new("tmux").args(args).env("TMUX_TMPDIR", &root).output().unwrap();
+        assert!(tmux(&["-L", "exact", "new-session", "-d", "-s", "workshop"]).status.success());
+        let run = |name: &str| {
+            let script = created_at_script("tmux", "exact", name, 1);
+            let out = Command::new("/bin/sh").args(["-c", &script]).env("TMUX_TMPDIR", &root).output().unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        assert!(run("workshop").parse::<u64>().is_ok());
+        assert_eq!(run("work"), "", "`work` must not prefix-match `workshop`");
+        tmux(&["-L", "exact", "kill-server"]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -45,6 +45,7 @@ export function alreadyImported(
   metas: Iterable<SessionMeta>, server: LoadedServer, add: { socketName: string; name: string },
 ): boolean {
   for (const meta of metas) {
+    if (meta.archived) continue;   // Rust ignores archived rows too: a re-created session is new
     if (meta.session === add.name && meta.socketName === add.socketName
         && meta.transport === server.kind && meta.host === server.host) return true;
   }
@@ -53,15 +54,18 @@ export function alreadyImported(
 
 export interface SyncTotals {
   added: number; renamed: number; missing: number; restored: number; orphaned: number; failed: number;
+  /** Sockets and sessions whose names Buoy cannot import. */
+  skippedNames: number;
   /** Some server's Maestri listing was incomplete, so its "not in Maestri" marks were skipped. */
   maestriIncomplete: boolean;
 }
 export const emptyTotals = (): SyncTotals => (
-  { added: 0, renamed: 0, missing: 0, restored: 0, orphaned: 0, failed: 0, maestriIncomplete: false });
+  { added: 0, renamed: 0, missing: 0, restored: 0, orphaned: 0, failed: 0, skippedNames: 0, maestriIncomplete: false });
 
 export function summarizeSync(t: SyncTotals): string {
   return `Servers: ${t.added} added, ${t.renamed} renamed/moved, ${t.missing} missing, ${t.restored} back, ${t.orphaned} not in Maestri`
     + (t.failed ? `, ${t.failed} failed` : '')
+    + (t.skippedNames ? `, ${t.skippedNames} skipped: unsupported names` : '')
     + (t.maestriIncomplete ? '; Maestri list incomplete, not-in-Maestri marks skipped' : '');
 }
 
@@ -117,13 +121,27 @@ export function applySyncReport(
   return { renamed, missing, restored, orphaned };
 }
 
-/** The report only says what became orphaned/missing; mirror the saved flags so a cleared flag
- *  disappears too. Only these two backend-owned flags are copied, never titles or other state. */
+/** The report only says what became orphaned/missing or retitled; mirror the saved flags so a
+ *  cleared flag disappears too, and the saved title (the report's patch is skipped while a rename
+ *  editor is open, and a later refresh would not repeat it). A row being renamed keeps its title. */
 export function mirrorSyncFlags(rows: Map<string, RowRef>, saved: SessionMeta[]): void {
   for (const meta of saved) {
     const row = rows.get(meta.id);
     if (!row || row.meta.session !== meta.session || row.meta.host !== meta.host) continue;
     if (meta.missing) row.meta.missing = true; else delete row.meta.missing;
     if (meta.maestriOrphan) row.meta.maestriOrphan = true; else delete row.meta.maestriOrphan;
+    if (!row.renaming && meta.title) row.meta.title = meta.title;
   }
+}
+
+/** One in-flight sync+import operation at a time: Refresh servers and Load all both use it. */
+export function createExclusive() {
+  let busy = false;
+  return {
+    async run<T>(fn: () => Promise<T>): Promise<{ ran: true; value: T } | { ran: false }> {
+      if (busy) return { ran: false };
+      busy = true;
+      try { return { ran: true, value: await fn() }; } finally { busy = false; }
+    },
+  };
 }

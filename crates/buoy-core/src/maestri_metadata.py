@@ -83,7 +83,12 @@ def collect_full():
     def add(identity, name, workspace, floor):
         nonlocal complete
         identity = uuid(identity)
-        if not identity or identity in ambiguous or not name:
+        if not identity or identity in ambiguous:
+            return
+        if not name:
+            # A real terminal we cannot title must read as unknown, never as absent from Maestri.
+            records.pop(identity, None)
+            ambiguous.add(identity)
             return
         record = {"id": identity, "name": name, "workspace": workspace, "floor": floor}
         if identity in records and records[identity] != record:

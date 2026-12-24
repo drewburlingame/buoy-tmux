@@ -84,6 +84,8 @@ export interface CreateSessionMeta {
   restorePending?: boolean;
   tmuxCreatedAt?: number;
   maestriOrphan?: boolean;
+  /** Import from a discovery snapshot: refuse if that exact tmux session (tmuxCreatedAt) is gone. */
+  expectExisting?: boolean;
   /** Ephemeral SSH credential for runtimes without an OS ssh-agent. Never persisted in SessionMeta. */
   sshPassword?: string;
 }
@@ -140,6 +142,8 @@ export interface SyncReport {
   orphaned: string[];
   unchanged: number;
   skipped: number;
+  /** Sockets and sessions left out because their names are unsupported. */
+  skippedNames?: number;
   maestriKnown: boolean;
 }
 
