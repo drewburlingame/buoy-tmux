@@ -103,6 +103,28 @@ describe('Tauri UI: load and refresh servers', () => {
     await js(`document.querySelector('#tmux-discovery .discovered-session').click()`);
   };
 
+  it('a partial Load all leaves no manual selection behind', async () => {
+    const two = { tmuxPath: '/usr/bin/tmux', tmuxVersion: [3, 6], sessions: [
+      { socketName: 'default', name: 'maestri-a', windows: 1, attached: 0, created: 10 },
+      { socketName: 'default', name: 'maestri-b', windows: 1, attached: 0, created: 11 },
+    ] };
+    await loadFixture([], {}, { serverSync: { report: syncReport({ added: [
+      added('maestri-a', 'Demo / F / alpha'), added('maestri-b', 'Demo / F / beta'),
+    ] }) }, discovery: two, rejectCreateSessions: { 'maestri-b': 'Demo import failed' } });
+    await js(`document.getElementById('new').click()`);
+    await js(`document.getElementById('f-host').value = 'me@box'`);
+    await $('#f-import-mode').click();
+    await $('#f-discover').click();
+    await browser.waitUntil(async () => js(`document.querySelectorAll('#tmux-discovery .discovered-session').length === 2`));
+    await js(`document.querySelectorAll('#tmux-discovery .discovered-session').forEach(el => el.click())`);
+    assert.equal(await js(`document.querySelectorAll('#tmux-discovery .discovered-session.selected').length`), 2);
+    await $('#f-load-all').click();
+    await browser.waitUntil(async () => js(`document.getElementById('f-err').textContent.includes('Demo import failed')`));
+    assert.equal(await js(`document.querySelectorAll('#tmux-discovery .discovered-session.selected').length`), 0);
+    assert.equal(await js(`document.getElementById('f-ok').textContent.trim()`), 'Import');
+    assert.equal(await js(`document.querySelectorAll('#sessions .session').length`), 1);
+  });
+
   it('a manual import blocks Refresh servers and Load all until it finishes', async () => {
     await loadFixture([], {}, { serverSync: { report: syncReport() }, discovery, delay: { create_session: 1200 } });
     await js(`localStorage.setItem('buoy.servers.v1', JSON.stringify([{ kind: 'ssh', host: 'me@box' }]))`);

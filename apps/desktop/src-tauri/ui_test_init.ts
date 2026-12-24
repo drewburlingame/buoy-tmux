@@ -34,7 +34,7 @@ interface TestBackend {
       kind?: string; host?: string; tmuxPath: string; tmuxVersion: number[] | null;
       added: Array<{ socketName: string; name: string; created: number; windows: number; title: string; maestriOrphan: boolean }>;
       retitled: Array<{ id: string; previousTitle: string | null; title: string }>;
-      missing: string[]; restored: string[]; orphaned: string[];
+      missing: string[]; restored: string[]; orphaned: string[]; stopped?: string[];
       unchanged: number; skipped: number; maestriKnown: boolean;
     };
     clearOrphans?: string[];
@@ -213,7 +213,7 @@ interface Window {
       case 'sync_server': {
         const sync = clone(backend.serverSync);
         if (!sync) throw new Error('no serverSync fixture');
-        const report = { ...sync.report, kind: String(args.kind), host: String(args.host ?? '') };
+        const report = { ...sync.report, stopped: sync.report.stopped ?? sync.report.missing, kind: String(args.kind), host: String(args.host ?? '') };
         const row = (id: string) => fixture.sessions.find(session => session.id === id);
         for (const patch of report.retitled) {
           const saved = row(patch.id);

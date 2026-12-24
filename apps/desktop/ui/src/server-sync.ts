@@ -42,13 +42,11 @@ export function rememberServer(storage: ServerStorage | null | undefined, server
 
 /** Does a view already hold this tmux session on this server? (A sync snapshot can race imports.) */
 export function alreadyImported(
-  metas: Iterable<SessionMeta>, server: LoadedServer, add: { socketName: string; name: string; created?: number },
+  metas: Iterable<SessionMeta>, server: LoadedServer, add: { socketName: string; name: string },
 ): boolean {
   for (const meta of metas) {
     // Rust ignores archived rows too: a re-created session is new. A missing row's session is gone.
     if (meta.archived || meta.missing) continue;
-    // Same name but another creation time: a replacement, not the session this row holds.
-    if (add.created && meta.tmuxCreatedAt && add.created !== meta.tmuxCreatedAt) continue;
     if (meta.session === add.name && meta.socketName === add.socketName
         && meta.transport === server.kind && meta.host === server.host) return true;
   }
@@ -66,6 +64,11 @@ export interface SyncTotals {
 }
 export const emptyTotals = (): SyncTotals => (
   { added: 0, renamed: 0, missing: 0, restored: 0, orphaned: 0, failed: 0, skippedNames: 0, skippedSockets: 0, maestriIncomplete: false });
+
+/** Add one server's import outcome to the refresh totals. */
+export function addImportResult(totals: SyncTotals, result: { imported: number; orphaned: number; errors: unknown[] }): void {
+  totals.added += result.imported; totals.orphaned += result.orphaned; totals.failed += result.errors.length;
+}
 
 export function summarizeSync(t: SyncTotals): string {
   return `Servers: ${t.added} added, ${t.renamed} renamed/moved, ${t.missing} missing, ${t.restored} back, ${t.orphaned} not in Maestri`
@@ -117,12 +120,13 @@ export function applySyncReport(
   }
   for (const id of report.missing) {
     const row = rows.get(id);
-    if (row) {
-      row.meta.missing = true; missing++;
-      // The backend dropped this row's connection (the app's normal "backend ended" state): a
-      // later restore must be able to connect again instead of finding `started` still set.
-      row.started = false; row.state = 'idle'; row.inputReady = false;
-    }
+    if (row) { row.meta.missing = true; missing++; }
+  }
+  for (const id of report.stopped) {
+    const row = rows.get(id);
+    // Rust took this row's backend out (the app's normal "backend ended" state): a later restore
+    // must be able to connect again instead of finding `started` still set.
+    if (row) { row.started = false; row.state = 'idle'; row.inputReady = false; }
   }
   for (const id of report.restored) {
     const row = rows.get(id);
@@ -145,6 +149,7 @@ export function mirrorSyncFlags(rows: Map<string, RowRef>, saved: SessionMeta[])
     if (meta.missing) row.meta.missing = true; else delete row.meta.missing;
     if (meta.maestriOrphan) row.meta.maestriOrphan = true; else delete row.meta.maestriOrphan;
     if (!row.renaming && meta.title) row.meta.title = meta.title;
+    if (meta.tmuxCreatedAt) row.meta.tmuxCreatedAt = meta.tmuxCreatedAt;
   }
 }
 

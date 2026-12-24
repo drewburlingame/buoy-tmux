@@ -63,6 +63,8 @@ pub struct SyncReport {
     pub missing: Vec<String>,
     pub restored: Vec<String>,
     pub orphaned: Vec<String>,
+    /// Rows whose running backend this sync took out (a subset of `missing`).
+    pub stopped: Vec<String>,
     pub unchanged: usize,
     pub skipped: usize,
     /// Sessions left out because their names fail validation.
@@ -101,25 +103,15 @@ pub fn plan_sync(
         // A legacy row with no stored socket lives where its lifecycle derives it.
         let socket = crate::session_socket(row);
         let socket = socket.as_str();
-        // A same-named session created at another time is a replacement, not this row's session.
-        // Buoy's own sockets are exempt: its reconnect re-creates them without refreshing the time.
-        let buoy_owned = buoy_core::is_buoy_socket(socket);
-        // A default-socket `maestri-<uuid>` session is identified by its uuid: Maestri relaunches
-        // the terminal after a reboot as a new tmux session of the same name.
-        let maestri = buoy_core::maestri_status(&MaestriLabels::default(), socket, &row.session)
-            != MaestriStatus::NotMaestri;
-        let found = live.get(&(socket, row.session.as_str())).filter(|session| {
-            buoy_owned || maestri || row.tmux_created_at.map_or(true, |created| created == session.created)
-        });
+        let found = live.get(&(socket, row.session.as_str()));
         if found.is_some() { known.insert((socket.to_string(), row.session.clone())); }
         let mut change = RowChange {
             id: row.id.clone(), title: None, missing: None, maestri_orphan: None, tmux_created_at: None,
         };
         if let Some(session) = found {
             if row.missing { change.missing = Some(false); }
-            if maestri && row.tmux_created_at.is_some_and(|created| created != session.created) {
-                change.tmux_created_at = Some(session.created);
-            }
+            // Buoy does not keep the creation time current, so it follows the live session.
+            if row.tmux_created_at != Some(session.created) { change.tmux_created_at = Some(session.created); }
             let orphan = match buoy_core::maestri_status(labels, socket, &row.session) {
                 MaestriStatus::Labeled(title) => {
                     if row.title.as_deref() != Some(&title) { change.title = Some(title); }
@@ -225,11 +217,11 @@ fn live_is_snapshot_row(snapshot: &[SessionMeta], id: &str, live: &SessionMeta) 
 fn take_missing_backends<T>(
     running: &mut std::collections::HashMap<String, T>, applied: &[RowChange],
     unchanged_since_snapshot: impl Fn(&str, &T) -> bool,
-) -> Vec<T> {
+) -> Vec<(String, T)> {
     let mut taken = Vec::new();
     for change in applied.iter().filter(|change| change.missing == Some(true)) {
         if running.get(&change.id).is_some_and(|session| unchanged_since_snapshot(&change.id, session)) {
-            taken.extend(running.remove(&change.id));
+            taken.extend(running.remove(&change.id).map(|session| (change.id.clone(), session)));
         }
     }
     taken
@@ -294,7 +286,8 @@ pub async fn sync_server(app: AppHandle, kind: String, host: String) -> Result<S
             }
         }
         drop(running);
-        for session in &stopped {
+        report.stopped = stopped.iter().map(|(id, _)| id.clone()).collect();
+        for (_, session) in &stopped {
             session.backend.kill();
             state.tunnels.close_session(&session.meta.id);
             // The same event the app emits when a backend ends, so the view stops showing it
@@ -381,57 +374,27 @@ mod tests {
     }
 
     #[test]
-    fn a_replacement_session_is_not_the_original() {
-        let mut saved = row("a", "work", Some("default"));
-        saved.tmux_created_at = Some(100);
-        let plan = plan_sync(&[saved.clone()], "local", "", &[live_at("default", "work", 200)], &none(), &listing(&[]));
-        assert_eq!(plan.changes[0].missing, Some(true));
-        assert_eq!(plan.added.len(), 1);
-        assert_eq!(plan.added[0].created, 200);
-        // The same instance still matches, and a row with no recorded time matches by name.
-        let same = plan_sync(&[saved.clone()], "local", "", &[live_at("default", "work", 100)], &none(), &listing(&[]));
-        assert!(same.changes.is_empty() && same.added.is_empty());
-        saved.tmux_created_at = None;
-        let by_name = plan_sync(&[saved], "local", "", &[live_at("default", "work", 200)], &none(), &listing(&[]));
-        assert!(by_name.changes.is_empty() && by_name.added.is_empty());
-    }
-
-    #[test]
-    fn a_maestri_session_survives_a_reboot_with_a_new_created_time() {
-        // Maestri relaunches the terminal after a reboot: same `maestri-<uuid>` name, new tmux session.
-        let mut saved = row("a", &m(ID), Some("default"));
-        saved.tmux_created_at = Some(100);
-        saved.title = Some("Demo / Ground / orch".into());
-        let l = labels(&[(ID, "Ground", "orch")], true, &[]);
-        let plan = plan_sync(&[saved.clone()], "local", "", &[live_at("default", &m(ID), 200)], &l, &listing(&[]));
-        assert!(plan.added.is_empty(), "{:?}", plan.added);
-        assert_eq!(plan.changes.len(), 1, "{:?}", plan.changes);
-        assert_eq!(plan.changes[0].missing, None);
-        assert_eq!(plan.changes[0].tmux_created_at, Some(200));
-        let mut current = vec![saved.clone()];
-        let mut report = SyncReport::default();
-        apply_plan(&mut current, &[saved.clone()], &plan, &mut report, &BTreeSet::new());
-        assert_eq!(current[0].tmux_created_at, Some(200));
-        assert!(!current[0].missing && report.missing.is_empty());
-        // An ordinary same-named session on the default socket is still a replacement.
-        let mut ordinary = row("b", "work", Some("default"));
-        ordinary.tmux_created_at = Some(100);
-        let plan = plan_sync(&[ordinary], "local", "", &[live_at("default", "work", 200)], &l, &listing(&[]));
-        assert_eq!(plan.changes[0].missing, Some(true));
-        assert_eq!(plan.changes[0].tmux_created_at, None);
-        // An unchanged created time plans no update.
-        let plan = plan_sync(&[saved], "local", "", &[live_at("default", &m(ID), 100)], &l, &listing(&[]));
-        assert!(plan.changes.is_empty());
-    }
-
-    #[test]
-    fn buoy_owned_sockets_match_by_name_after_buoy_recreates_the_session() {
-        // Buoy's reconnect re-creates its own sessions without refreshing tmux_created_at.
-        for socket in ["dtcc3-7-dt-x", "dtapp3-7", "buoy-mobile-1"] {
-            let mut saved = row("a", "dt-x", Some(socket));
-            saved.tmux_created_at = Some(100);
-            let plan = plan_sync(&[saved], "local", "", &[live_at(socket, "dt-x", 200)], &none(), &listing(&[]));
-            assert!(plan.changes.is_empty() && plan.added.is_empty(), "{socket}: {plan:?}");
+    fn a_row_matches_a_same_named_session_whatever_its_created_time() {
+        for socket in ["default", "dtcc3-7-dt-x", "dtapp3-7"] {
+            for (session, saved_at) in [("work", Some(100)), ("dt-x", Some(100)), ("work", None), ("work", Some(200))] {
+                let mut saved = row("a", session, Some(socket));
+                saved.tmux_created_at = saved_at;
+                let plan = plan_sync(&[saved.clone()], "local", "", &[live_at(socket, session, 200)], &none(), &listing(&[]));
+                assert!(plan.added.is_empty(), "{socket}/{session}/{saved_at:?}: {:?}", plan.added);
+                assert!(plan.changes.iter().all(|change| change.missing.is_none()), "{:?}", plan.changes);
+                // The saved time follows the live one; an equal time plans nothing.
+                if saved_at == Some(200) {
+                    assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+                } else {
+                    assert_eq!(plan.changes.len(), 1, "{:?}", plan.changes);
+                    assert_eq!(plan.changes[0].tmux_created_at, Some(200));
+                    let mut current = vec![saved.clone()];
+                    let mut report = SyncReport::default();
+                    apply_plan(&mut current, &[saved], &plan, &mut report, &BTreeSet::new());
+                    assert_eq!(current[0].tmux_created_at, Some(200));
+                    assert!(!current[0].missing && report.missing.is_empty());
+                }
+            }
         }
     }
 
@@ -623,7 +586,7 @@ mod tests {
             [("a".to_string(), live.clone())].into();
         let taken = take_missing_backends(&mut running, &applied,
             |id, session| live_is_snapshot_row(&snapshot, id, session));
-        assert_eq!(taken.len(), 1, "the backend must be stopped");
+        assert_eq!(taken.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["a"], "the backend must be stopped");
         // A different session behind the same id is not the snapshot row.
         for change in [|m: &mut SessionMeta| m.session = "other".to_string(),
                        |m: &mut SessionMeta| m.host = "me@elsewhere".to_string(),
@@ -662,7 +625,7 @@ mod tests {
             .iter().map(|id| (id.to_string(), *id)).collect();
         // `moved` changed since the snapshot, so its backend is left alone.
         let taken = take_missing_backends(&mut running, &applied, |id, _| id != "moved");
-        assert_eq!(taken, vec!["gone"]);
+        assert_eq!(taken, vec![("gone".to_string(), "gone")]);
         let mut left: Vec<_> = running.keys().cloned().collect();
         left.sort();
         assert_eq!(left, ["back", "moved", "other", "same"]);

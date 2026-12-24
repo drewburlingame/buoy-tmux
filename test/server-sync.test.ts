@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import {
   alreadyImported, applySyncReport, mirrorSyncFlags, readServers, rememberServer, serversStorageKey,
-  snapshotRows, summarizeSync, createExclusive, emptyTotals, blocksAttach, type RowRef,
+  snapshotRows, summarizeSync, createExclusive, emptyTotals, blocksAttach, addImportResult, type RowRef,
 } from '../apps/desktop/ui/src/server-sync.js';
 import type { SessionMeta, SyncReport } from '../apps/desktop/ui/src/types.js';
 
@@ -16,7 +16,7 @@ const meta = (id: string, over: Partial<SessionMeta> = {}): SessionMeta => ({
 });
 const report = (over: Partial<SyncReport> = {}): SyncReport => ({
   kind: 'ssh', host: 'me@box', tmuxPath: '/usr/bin/tmux', tmuxVersion: [3, 6], added: [], retitled: [],
-  missing: [], restored: [], orphaned: [], unchanged: 0, skipped: 0, maestriKnown: true, ...over,
+  missing: [], restored: [], orphaned: [], stopped: [], unchanged: 0, skipped: 0, maestriKnown: true, ...over,
 });
 const rowsOf = (...metas: SessionMeta[]) => new Map<string, RowRef>(metas.map(m => [m.id, { meta: m }]));
 
@@ -71,7 +71,7 @@ test('a row marked missing forgets its backend so a later restore can connect ag
     ['2', { meta: meta('2'), started: true, state: 'connected', inputReady: true }],
   ]);
   const snap = snapshotRows(rows);
-  applySyncReport(report({ missing: ['1'] }), rows, snap);
+  applySyncReport(report({ missing: ['1'], stopped: ['1'] }), rows, snap);
   const gone = rows.get('1')!;
   assert.equal(gone.started, false);
   assert.notEqual(gone.state, 'connected');
@@ -130,21 +130,41 @@ test('alreadyImported ignores archived rows, so a re-created session is added ag
   assert.equal(alreadyImported([meta('1', { archived: true }), meta('1b', { session: 's-1' })], server, add), true);
 });
 
-test('a replacement session is imported: the old row is missing and has another created time', () => {
+test('alreadyImported ignores creation times: a same-named live row is the session', () => {
   const server = { kind: 'ssh' as const, host: 'me@box' };
-  const old = meta('1', { session: 'work', tmuxCreatedAt: 100 });
-  const rows = rowsOf(old);
-  // Rust reported work@100 missing and work@200 added.
-  const sync = report({ missing: ['1'], added: [{ socketName: 'default', name: 'work', created: 200, windows: 1, title: 'work', maestriOrphan: false }] });
-  applySyncReport(sync, rows, snapshotRows(rows));
-  const add = sync.added[0]!;
-  assert.equal(alreadyImported([old], server, add), false);
-  // Even a row not (yet) marked missing is a different session when both created times are known.
-  assert.equal(alreadyImported([meta('2', { session: 'work', tmuxCreatedAt: 100 })], server, add), false);
-  // The same instance, or an unknown time on either side, still counts as imported.
-  assert.equal(alreadyImported([meta('2', { session: 'work', tmuxCreatedAt: 200 })], server, add), true);
-  assert.equal(alreadyImported([meta('2', { session: 'work' })], server, add), true);
-  assert.equal(alreadyImported([meta('2', { session: 'work', tmuxCreatedAt: 100 })], server, { ...add, created: 0 }), true);
+  const add = { socketName: 'default', name: 'work', created: 200 };
+  for (const over of [{ tmuxCreatedAt: 100 }, { tmuxCreatedAt: 200 }, {}]) {
+    assert.equal(alreadyImported([meta('1', { session: 'work', ...over })], server, add), true);
+  }
+  assert.equal(alreadyImported([meta('1', { session: 'work', tmuxCreatedAt: 100, missing: true })], server, add), false);
+});
+
+test('mirrorSyncFlags follows the saved creation time so a reconnect never submits a stale one', () => {
+  const rows = rowsOf(meta('1', { tmuxCreatedAt: 100 }), meta('2'));
+  mirrorSyncFlags(rows, [meta('1', { tmuxCreatedAt: 200 }), meta('2', { tmuxCreatedAt: 300 })]);
+  assert.equal(rows.get('1')!.meta.tmuxCreatedAt, 200);
+  assert.equal(rows.get('2')!.meta.tmuxCreatedAt, 300);
+  mirrorSyncFlags(rows, [meta('1')]);
+  assert.equal(rows.get('1')!.meta.tmuxCreatedAt, 200, 'a saved row with no time does not erase it');
+});
+
+test('only rows whose backend Rust stopped forget their connection', () => {
+  const rows = new Map<string, RowRef>([
+    ['1', { meta: meta('1'), started: true, state: 'connected', inputReady: true }],
+    ['2', { meta: meta('2'), started: true, state: 'connected', inputReady: true }],
+  ]);
+  const result = applySyncReport(report({ missing: ['1', '2'], stopped: ['1'] }), rows, snapshotRows(rows));
+  assert.equal(result.missing, 2);
+  assert.equal(rows.get('2')!.meta.missing, true);
+  assert.deepEqual([rows.get('1')!.started, rows.get('1')!.state, rows.get('1')!.inputReady], [false, 'idle', false]);
+  assert.deepEqual([rows.get('2')!.started, rows.get('2')!.state, rows.get('2')!.inputReady], [true, 'connected', true]);
+});
+
+test('imported not-in-Maestri sessions count toward the refresh totals', () => {
+  const totals = emptyTotals();
+  addImportResult(totals, { imported: 2, orphaned: 1, errors: ['x'] });
+  assert.deepEqual([totals.added, totals.orphaned, totals.failed], [2, 1, 1]);
+  assert.ok(summarizeSync(totals).includes('1 not in Maestri'));
 });
 
 test('only one sync operation runs at a time and the guard is released afterwards, even on failure', async () => {

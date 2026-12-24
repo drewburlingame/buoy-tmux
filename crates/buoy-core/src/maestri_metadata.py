@@ -154,6 +154,8 @@ def collect_full():
                 node, depth = stack.pop()
                 visited += 1
                 if depth > 64:
+                    # Skipped, and a terminal may sit below it.
+                    complete = False
                     continue
                 if isinstance(node, dict):
                     content = node.get("content")
@@ -163,6 +165,9 @@ def collect_full():
                         name = clean(terminal.get("name"))
                         add(terminal.get("id"), name, workspace, floor)
                         add(node.get("id"), name, workspace, floor)
+                    elif isinstance(content, dict) and "terminal" in content:
+                        # A terminal we cannot read is not an absent one.
+                        complete = False
                     for value in node.values():
                         if isinstance(value, (dict, list)):
                             stack.append((value, depth + 1))

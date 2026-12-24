@@ -21,7 +21,7 @@ import { trackCommandText } from './terminalInput.js';
 import { buildSidebarTree, installSidebarResize, readSidebarPreferences, reorderSidebarSiblings, saveSidebarPreferences, sidebarPath } from './sidebar.js';
 import type { SidebarNode } from './sidebar.js';
 import {
-  alreadyImported, applySyncReport, blocksAttach, createExclusive, emptyTotals, mirrorSyncFlags, readServers, rememberServer, snapshotRows, summarizeSync,
+  alreadyImported, applySyncReport, blocksAttach, createExclusive, addImportResult, emptyTotals, mirrorSyncFlags, readServers, rememberServer, snapshotRows, summarizeSync,
 } from './server-sync.js';
 import type { RowSnapshot } from './server-sync.js';
 import { createFileViewerTab } from './fileViewerTab.js';
@@ -319,17 +319,17 @@ async function applyServerReport(report: SyncReport, snapshot: Map<string, RowSn
 async function importAdded(report: SyncReport, mode: 'control' | 'plain', progress?: (done: number, total: number) => void) {
   const server = { kind: report.kind, host: report.host };
   const todo = report.added.filter(add => !alreadyImported([...views.values()].map(v => v.meta), server, add));
-  let imported = 0, lastId: string | undefined;
+  let imported = 0, orphaned = 0, lastId: string | undefined;
   const errors: string[] = [];
   for (const add of todo) {
     progress?.(imported + errors.length + 1, todo.length);
     // Another import may have added it since the list was filtered.
     if (alreadyImported([...views.values()].map(v => v.meta), server, add)) continue;
-    try { lastId = await importSession(addedMeta(report, add, mode)); imported++; }
+    try { lastId = await importSession(addedMeta(report, add, mode)); imported++; if (add.maestriOrphan) orphaned++; }
     catch (error) { errors.push(errorMessage(error) || 'unknown error'); }
     renderSidebar();
   }
-  return { imported, lastId, errors, total: todo.length };
+  return { imported, orphaned, lastId, errors, total: todo.length };
 }
 
 // Refresh servers and Load all each sync and then import; only one may run at a time or both
@@ -378,7 +378,7 @@ if (serversRefreshButton) serversRefreshButton.onclick = async () => {
         totals.skippedNames += report.skippedNames ?? 0;
         totals.skippedSockets += report.skippedSockets ?? 0;
         const result = await importAdded(report, runtimeCapabilities.nativeTabs ? 'control' : 'plain');
-        totals.added += result.imported; totals.failed += result.errors.length;
+        addImportResult(totals, result);
         for (const error of result.errors) problems.push(`${label}: ${error}`);
       } catch (error) {
         totals.failed++;
@@ -3169,6 +3169,8 @@ loadAllButton?.addEventListener('click', async () => {
       discoveryEl.className = 'on';
       discoveryEl.textContent = `Importing ${done} of ${total}…`;
     });
+    // What was imported is no longer a pending selection: a later Import must not repeat it.
+    selectedDiscovered.clear();
     if (result.errors.length) {
       errorEl.textContent = `Imported ${result.imported} of ${result.total}. Could not import session: ${result.errors[0]}`;
       return;

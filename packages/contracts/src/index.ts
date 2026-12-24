@@ -140,6 +140,8 @@ export interface SyncReport {
   missing: string[];
   restored: string[];
   orphaned: string[];
+  /** Rows whose running backend the sync took out (a subset of `missing`). */
+  stopped: string[];
   unchanged: number;
   skipped: number;
   /** Sessions left out because their names are unsupported. */

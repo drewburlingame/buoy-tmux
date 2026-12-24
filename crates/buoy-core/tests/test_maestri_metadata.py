@@ -129,6 +129,19 @@ class MetadataTests(unittest.TestCase):
                 self.assertFalse(complete)
                 self.write(document(), 1)
 
+    def test_a_skipped_node_or_terminal_payload_makes_the_listing_incomplete(self):
+        deep = node("deep", "EEEEEEEE-1111-2222-3333-FFFFFFFFFFFF", "99999999-1111-2222-3333-FFFFFFFFFFFF")
+        for _ in range(70):
+            deep = {"child": deep}
+        for name, bad in (("too deep", document(nodes=[deep])),
+                          ("terminal payload not an object", document(nodes=[{"id": NODE, "content": {"terminal": {"_0": "oops"}}}])),
+                          ("terminal variant not an object", document(nodes=[{"id": NODE, "content": {"terminal": "oops"}}]))):
+            with self.subTest(name=name):
+                self.write(bad)
+                self.assertFalse(collector.collect_full()[2])
+        self.write(document())
+        self.assertTrue(collector.collect_full()[2])
+
     def test_a_wellformed_workspace_stays_complete(self):
         self.write(document(floors=[{"name": "Jira", "nodes": []}]))
         self.assertTrue(collector.collect_full()[2])
