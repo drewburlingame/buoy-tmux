@@ -85,6 +85,22 @@ class MetadataTests(unittest.TestCase):
         broken.write_text("{broken")
         self.assertFalse(collector.collect_full()[2])
 
+    def test_zero_terminals_still_emits_a_complete_empty_frame(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            collector.main()
+        prefix, encoded = output.getvalue().strip().split("\t")
+        self.assertEqual(prefix, "BUOY_MAESTRI")
+        data = json.loads(base64.b64decode(encoded))
+        self.assertEqual((data["terminals"], data["complete"], data["ambiguous"]), ([], True, []))
+
+    def test_no_workspaces_directory_emits_nothing(self):
+        self.root.rmdir()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            collector.main()
+        self.assertEqual(output.getvalue(), "")
+
     def test_corrupt_file_does_not_hide_a_healthy_workspace(self):
         path = self.write(document())
         path.write_text("{broken")

@@ -21,7 +21,7 @@ import { trackCommandText } from './terminalInput.js';
 import { buildSidebarTree, installSidebarResize, readSidebarPreferences, reorderSidebarSiblings, saveSidebarPreferences, sidebarPath } from './sidebar.js';
 import type { SidebarNode } from './sidebar.js';
 import {
-  alreadyImported, applySyncReport, emptyTotals, mirrorSyncFlags, readServers, rememberServer, snapshotRows, summarizeSync,
+  alreadyImported, applySyncReport, blocksAttach, emptyTotals, mirrorSyncFlags, readServers, rememberServer, snapshotRows, summarizeSync,
 } from './server-sync.js';
 import type { RowSnapshot } from './server-sync.js';
 import { createFileViewerTab } from './fileViewerTab.js';
@@ -365,6 +365,7 @@ if (serversRefreshButton) serversRefreshButton.onclick = async () => {
         const applied = await applyServerReport(report, snapshot);
         totals.renamed += applied.renamed; totals.missing += applied.missing;
         totals.restored += applied.restored; totals.orphaned += applied.orphaned;
+        if (!report.maestriKnown) totals.maestriIncomplete = true;
         const result = await importAdded(report, runtimeCapabilities.nativeTabs ? 'control' : 'plain');
         totals.added += result.imported; totals.failed += result.errors.length;
         for (const error of result.errors) problems.push(`${label}: ${error}`);
@@ -1031,7 +1032,7 @@ async function mount(id: string, userInitiated = false): Promise<void> {
   const v = views.get(id);
   if (!v) return;
   if (v.meta.archived) { await resumeSession(id); return; }
-  if (v.meta.missing) {
+  if (blocksAttach(v.meta)) {
     // The tmux session is gone from its host: select the card but never touch the backend.
     setStatus(missingMessage(v));
     showToast(missingMessage(v));
@@ -1076,7 +1077,7 @@ async function mount(id: string, userInitiated = false): Promise<void> {
 // Shared by card activation and tunnel clicks. Starting a background workspace must not change
 // the selected terminal, and concurrent clicks must share the same backend creation.
 function connectSession(v: View): Promise<void> {
-  if (v.meta.missing) return Promise.reject(new Error(missingMessage(v)));
+  if (blocksAttach(v.meta)) return Promise.reject(new Error(missingMessage(v)));
   if (v.connectionAttempt) return v.connectionAttempt;
   if (v.started) return Promise.resolve();
   const id = v.meta.id;
@@ -1162,7 +1163,7 @@ function ensurePortSession(v: View): Promise<void> {
   const epoch = v.portEpoch || 0;
   const attempt = (async () => {
     if (v.meta.archived) throw new Error('This workspace has been closed.');
-    if (v.meta.missing) throw new Error(missingMessage(v));
+    if (blocksAttach(v.meta)) throw new Error(missingMessage(v));
     // Ready can arrive before create_session returns and installs its backend in AppState.
     if (v.connectionAttempt) await v.connectionAttempt;
     if (v.manualReconnect) await v.manualReconnect;
@@ -2016,6 +2017,7 @@ async function closeSession(id: string): Promise<void> {
   v.meta.detached = false;
   if (hints.length) v.meta.recoveryTabs = hints;
   v.meta.restorePending = true;
+  delete v.meta.missing;
   if (activeId === id) {
     activeId = null;
     tabsEl.className = ''; tabsEl.innerHTML = '';

@@ -173,7 +173,9 @@ def collect_full():
 
 def main():
     records, ambiguous, complete = collect_full()
-    if records:
+    # A readable listing with zero terminals is still a listing: it is what lets the app flag a
+    # `maestri-<uuid>` session whose terminal is gone. Without the directory there is no listing.
+    if records or complete:
         raw = json.dumps({"version": 1, "terminals": records, "complete": complete,
                           "ambiguous": ambiguous},
                          ensure_ascii=False, separators=(",", ":")).encode("utf-8")

@@ -161,12 +161,25 @@ mod tests {
         assert_eq!(maestri_status(&none, "default", &session()), MaestriStatus::Unknown);
         let truncated = parse_maestri_metadata(&frame_with(vec![label(ID, "orch")], false, vec![]));
         assert!(!truncated.is_authoritative());
-        assert_eq!(maestri_status(&truncated, "default", &session()), MaestriStatus::Unknown);
+        // "Not in Maestri" needs an authoritative listing; a label that is present does not.
+        let missing_id = "maestri-11111111111111111111111111111111";
+        assert_eq!(maestri_status(&truncated, "default", missing_id), MaestriStatus::Unknown);
+        assert_eq!(maestri_status(&truncated, "default", &session()),
+            MaestriStatus::Labeled("Project / Ground / orch".into()));
         // A listing from an older collector has no `complete` field: not authoritative.
         let old = parse_maestri_metadata(&frame(vec![label(ID, "orch")]));
-        assert_eq!(maestri_status(&old, "default", &session()), MaestriStatus::Unknown);
+        assert_eq!(maestri_status(&old, "default", missing_id), MaestriStatus::Unknown);
+        assert!(matches!(maestri_status(&old, "default", &session()), MaestriStatus::Labeled(_)));
         let bad = parse_maestri_metadata(b"BUOY_MAESTRI\tnot base64\n");
         assert_eq!(maestri_status(&bad, "default", &session()), MaestriStatus::Unknown);
+    }
+
+    #[test]
+    fn empty_complete_listing_is_authoritative_and_everything_is_unlabeled() {
+        let labels = parse_maestri_metadata(&frame_with(vec![], true, vec![]));
+        assert!(labels.is_authoritative());
+        assert_eq!(maestri_status(&labels, "default", &session()), MaestriStatus::Unlabeled);
+        assert_eq!(maestri_status(&labels, "default", "plain"), MaestriStatus::NotMaestri);
     }
 
     #[test]
@@ -246,6 +259,32 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn host_script_with_no_terminals_is_an_authoritative_empty_listing() {
+        if !std::process::Command::new("python3")
+            .args(["-I", "-c", "import json"])
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            eprintln!("SKIP: optional host Python is unavailable");
+            return;
+        }
+        let home = std::env::temp_dir().join(format!("buoy-maestri-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".maestri/workspaces")).unwrap();
+        let run = || std::process::Command::new("/bin/sh")
+            .args(["-c", &maestri_metadata_script()]).env("HOME", &home).output().unwrap();
+        let labels = parse_maestri_metadata(&run().stdout);
+        assert!(labels.is_authoritative());
+        assert_eq!(maestri_status(&labels, "default", &format!("maestri-{ID}")), MaestriStatus::Unlabeled);
+        // No Maestri workspaces directory at all: no listing, nothing concluded.
+        std::fs::remove_dir_all(home.join(".maestri")).unwrap();
+        let none = parse_maestri_metadata(&run().stdout);
+        assert_eq!(maestri_status(&none, "default", &format!("maestri-{ID}")), MaestriStatus::Unknown);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn missing_metadata_or_python_does_not_fail_discovery() {
         let home = std::env::temp_dir().join(format!(
             "buoy-maestri-{}-{}",
@@ -301,7 +340,7 @@ pub enum MaestriStatus {
     Labeled(String),
     /// A complete listing was read and does not contain this terminal.
     Unlabeled,
-    /// No complete listing, or this id was ambiguous: do not conclude anything.
+    /// No complete listing (and no label for this id), or this id was ambiguous: conclude nothing.
     Unknown,
 }
 
@@ -312,12 +351,15 @@ pub fn maestri_status(labels: &MaestriLabels, socket: &str, session: &str) -> Ma
     let Some(id) = session.strip_prefix("maestri-").and_then(normalize_uuid) else {
         return MaestriStatus::NotMaestri;
     };
-    if !labels.2 || labels.1.contains(&id) {
+    if labels.1.contains(&id) {
         return MaestriStatus::Unknown;
     }
+    // A label that is present is true even in an incomplete listing; only "not in Maestri" needs
+    // the whole listing.
     match maestri_session_title(labels, socket, session) {
         Some(title) => MaestriStatus::Labeled(title),
-        None => MaestriStatus::Unlabeled,
+        None if labels.2 => MaestriStatus::Unlabeled,
+        None => MaestriStatus::Unknown,
     }
 }
 

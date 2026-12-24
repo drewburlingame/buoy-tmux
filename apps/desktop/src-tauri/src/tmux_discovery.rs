@@ -37,6 +37,41 @@ pub struct DiscoveryResult {
     pub tmux_path: String,
     pub tmux_version: Option<(u32, u32)>,
     pub sessions: Vec<DiscoveredSession>,
+    #[serde(skip)]
+    pub sockets: SocketListing,
+}
+
+/// What the discovery script could actually list. Absence is only meaningful where the host was
+/// listed: an unreadable socket directory or a failing `list-sessions` looks like "no sessions".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SocketListing {
+    /// The tmux socket directory was readable, so a socket with no file there is really gone.
+    pub dir_ok: bool,
+    /// Sockets whose `list-sessions` failed: their sessions are unknown, not absent.
+    pub failed: std::collections::BTreeSet<String>,
+}
+
+impl SocketListing {
+    /// Was `socket` listed well enough to conclude that a session on it no longer exists?
+    pub fn listed(&self, socket: &str) -> bool {
+        self.dir_ok && !self.failed.contains(socket)
+    }
+}
+
+/// Read the status lines `discovery_script` prints next to the session rows.
+fn parse_socket_status(stdout: &[u8]) -> SocketListing {
+    let mut listing = SocketListing::default();
+    for line in String::from_utf8_lossy(stdout).lines() {
+        let fields: Vec<_> = line.split('\t').collect();
+        match fields.as_slice() {
+            ["BUOY_SOCKET_DIR", "ok"] => listing.dir_ok = true,
+            ["BUOY_SOCKET", socket, "fail"] if buoy_core::validate_socket_name(socket).is_ok() => {
+                listing.failed.insert((*socket).into());
+            }
+            _ => {}
+        }
+    }
+    listing
 }
 
 fn ssh_target(raw_host: &str) -> Result<(Vec<String>, String), String> {
@@ -86,13 +121,17 @@ fn discovery_script(tmux_path: &str) -> String {
     // New Desktop and Mobile builds both use the same dtcc/dtapp names from buoy-core.
     format!(
         "buoy_root=${{TMUX_TMPDIR:-/tmp}}; buoy_dir=\"$buoy_root/tmux-$(id -u)\"; \
-         if [ -d \"$buoy_dir\" ]; then \
+         if [ -d \"$buoy_dir\" ] && [ -r \"$buoy_dir\" ] && [ -x \"$buoy_dir\" ]; then \
+           printf 'BUOY_SOCKET_DIR\\tok\\n'; \
            for buoy_path in \"$buoy_dir/default\" \"$buoy_dir\"/dtcc* \"$buoy_dir\"/dtapp* \"$buoy_dir\"/buoy-mobile-*; do \
              [ -S \"$buoy_path\" ] || continue; buoy_socket=${{buoy_path##*/}}; \
              case \"$buoy_socket\" in default|dtcc*|dtapp*|buoy-mobile-*) ;; *) continue ;; esac; \
-             {tmux_path} -S \"$buoy_path\" list-sessions -F \"$buoy_socket\t{LIST_FORMAT}\" 2>/dev/null || :; \
+             if buoy_out=$({tmux_path} -S \"$buoy_path\" list-sessions -F \"$buoy_socket\t{LIST_FORMAT}\" 2>/dev/null); then \
+               [ -z \"$buoy_out\" ] || printf '%s\\n' \"$buoy_out\"; \
+               printf 'BUOY_SOCKET\\t%s\\tok\\n' \"$buoy_socket\"; \
+             else printf 'BUOY_SOCKET\\t%s\\tfail\\n' \"$buoy_socket\"; fi; \
            done; \
-         fi; {}{}",
+         else printf 'BUOY_SOCKET_DIR\\tabsent\\n'; fi; {}{}",
         buoy_core::remote_state_list_script(),
         buoy_core::maestri_metadata_script()
     )
@@ -222,6 +261,7 @@ pub fn discover_with_labels(
         &mut sessions,
         buoy_core::parse_remote_state_listing(&output.stdout),
     );
+    let sockets = parse_socket_status(&output.stdout);
     let labels = buoy_core::parse_maestri_metadata(&output.stdout);
     merge_maestri_titles(&mut sessions, &labels);
     Ok((
@@ -229,6 +269,7 @@ pub fn discover_with_labels(
             tmux_path,
             tmux_version: version,
             sessions,
+            sockets,
         },
         labels,
     ))
@@ -462,6 +503,56 @@ mod tests {
         assert_eq!(rows[0].windows, 3);
         assert_eq!(rows[0].attached, 2);
         assert_eq!(rows[0].socket_name, "dtcc3-7-new");
+    }
+
+    #[test]
+    fn socket_status_lines_are_parsed_and_never_mistaken_for_sessions() {
+        let out = b"BUOY_SOCKET_DIR\tok\nBUOY_SOCKET\tdefault\tok\ndefault\ta\t1\t0\t10\n\
+                    BUOY_SOCKET\tdtapp3-7\tfail\nBUOY_SOCKET\tbad name\tfail\nBUOY_SOCKET\tdtcc1\n";
+        let listing = parse_socket_status(out);
+        assert!(listing.dir_ok);
+        assert_eq!(listing.failed.iter().collect::<Vec<_>>(), ["dtapp3-7"]);
+        assert!(listing.listed("default") && listing.listed("dtcc9-gone") && !listing.listed("dtapp3-7"));
+        assert_eq!(parse_sessions(out).len(), 1);
+        let absent = parse_socket_status(b"BUOY_SOCKET_DIR\tabsent\n");
+        assert!(!absent.dir_ok && !absent.listed("default"));
+        assert!(!parse_socket_status(b"").listed("default"));
+        assert_eq!(parse_sessions(b"BUOY_SOCKET_DIR\tabsent\nBUOY_SOCKET\tdefault\tok\n").len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_reports_failed_sockets_and_a_missing_socket_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("buoy-disc-{}", std::process::id()));
+        let dir = root.join(format!("tmux-{}", uid_string()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A fake tmux that fails for one socket and lists one session for the other.
+        let fake = root.join("tmux");
+        std::fs::write(&fake, "#!/bin/sh\ncase \"$2\" in *dtapp9) exit 1 ;; esac\nprintf 'default\\ta\\t1\\t0\\t5\\n'\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["default", "dtapp9"] {
+            std::os::unix::net::UnixListener::bind(dir.join(name)).unwrap();
+        }
+        let run = |tmpdir: &std::path::Path| {
+            let script = discovery_script(fake.to_str().unwrap());
+            let output = Command::new("/bin/sh").args(["-c", &script])
+                .env("TMUX_TMPDIR", tmpdir).env("HOME", &root).output().unwrap();
+            output.stdout
+        };
+        let stdout = run(&root);
+        let listing = parse_socket_status(&stdout);
+        assert!(listing.dir_ok && listing.listed("default") && !listing.listed("dtapp9"));
+        assert_eq!(parse_sessions(&stdout).len(), 1);
+        let none = parse_socket_status(&run(&root.join("nowhere")));
+        assert!(!none.dir_ok && !none.listed("default"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn uid_string() -> String {
+        String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout).unwrap().trim().into()
     }
 
     #[test]

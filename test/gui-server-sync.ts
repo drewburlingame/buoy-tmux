@@ -61,6 +61,14 @@ describe('Tauri UI: load and refresh servers', () => {
     assert.deepEqual(await js('window.__errs'), []);
   });
 
+  it('a missing row that is waiting for a restore still attempts the connect', async () => {
+    await loadFixture(rows().slice(1, 2).map(row => ({ ...row, missing: true, restorePending: true })), {}, {});
+    await $('.session[data-id="s2"] .name').click();
+    await browser.waitUntil(async () => js(`window.__invocations.some(([n]) => n === 'create_session')`));
+    assert.equal(await js(`document.getElementById('status-message').textContent.includes('no longer exists')`), false);
+    assert.deepEqual(await js('window.__errs'), []);
+  });
+
   it('a rejected sync changes nothing and says why', async () => {
     await loadFixture(rows(), {}, { serverSync: { report: syncReport() }, reject: { sync_server: 'Demo host unreachable' } });
     await js(`localStorage.setItem('buoy.servers.v1', JSON.stringify([{ kind: 'ssh', host: 'me@box' }]))`);

@@ -250,7 +250,7 @@ interface Window {
           emit('session:ready', { id });
         }
         const existing = fixture.sessions.find((session) => session.id === id);
-        if (existing?.missing) throw new Error('session is missing from tmux');
+        if (existing?.missing && !existing.restorePending) throw new Error('session is missing from tmux');
         const stored = {
           id,
           host: String(meta.host ?? existing?.host ?? ''),
@@ -290,7 +290,7 @@ interface Window {
       }
       case 'session_close': {
         const stored = fixture.sessions.find((session) => session.id === args.id);
-        if (stored) { stored.archived = true; stored.detached = false; }
+        if (stored) { stored.archived = true; stored.detached = false; stored.restorePending = true; delete stored.missing; }
         return null;
       }
       case 'session_resume': {

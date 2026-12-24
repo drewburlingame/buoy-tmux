@@ -418,9 +418,16 @@ struct CreateArgs {
 /// A row a sync marked missing must not be attached: `new-session -A` would silently create a
 /// blank session under the old name. A deliberate recreate (restore_pending) is still allowed.
 fn missing_refusal(previous: Option<&SessionMeta>, restore_pending: bool) -> Option<String> {
-    previous.filter(|saved| saved.missing && !restore_pending).map(|_| {
+    previous.filter(|saved| saved.missing && !restore_pending && !saved.restore_pending).map(|_| {
         "this tmux session no longer exists on the host; refresh servers".to_string()
     })
+}
+
+/// `session_retry` / `session_force_reconnect` re-run `new-session -A`, so they get the same refusal
+/// as a fresh attach when the saved row was marked missing.
+fn reconnect_refusal(store: &SessionStore, id: &str) -> Option<String> {
+    let saved = store.load().into_iter().find(|saved| saved.id == id);
+    missing_refusal(saved.as_ref(), false)
 }
 
 #[tauri::command]
@@ -895,6 +902,8 @@ fn session_close_inner(state: &AppState, id: String, tabs: Vec<RecoveryTabHint>)
         saved.detached = false;
         saved.recovery_tabs = recovery_tabs;
         saved.restore_pending = true;
+        // Archived rows are restored from History; a stale missing flag would block that.
+        saved.missing = false;
     });
     if let Some(saved) = state.store.load().into_iter().find(|saved| saved.id == id) {
         // The tmux kill has already succeeded, so a registry failure must not turn Close into a
@@ -1080,8 +1089,10 @@ fn tab_rename(state: State<AppState>, id: String, win: String, title: String) {
 
 // User-initiated reconnect from a dead session (renderer 'retry').
 #[tauri::command]
-fn session_retry(state: State<AppState>, id: String) {
+fn session_retry(state: State<AppState>, id: String) -> Result<(), String> {
+    if let Some(error) = reconnect_refusal(&state.store, &id) { return Err(error); }
     if let Some(s) = state.sessions.lock().unwrap().get(&id) { s.backend.retry(); }
+    Ok(())
 }
 
 // User-initiated FORCE reconnect from any state (renderer 'forceReconnect') — reattach now even if
@@ -1092,6 +1103,7 @@ async fn session_force_reconnect(app: AppHandle, id: String) -> Result<(), Strin
         let state = app.state::<AppState>();
         let operation = state.lifecycle_lock(&id);
         let _guard = operation.lock().unwrap();
+        if let Some(error) = reconnect_refusal(&state.store, &id) { return Err(error); }
         let supervisor = {
             let sessions = state.sessions.lock().unwrap();
             match sessions.get(&id).map(|session| &session.backend) {
@@ -1550,6 +1562,25 @@ mod tests {
         row.missing = true;
         assert!(missing_refusal(Some(&row), false).unwrap().contains("no longer exists"));
         assert_eq!(missing_refusal(Some(&row), true), None);
+        // A saved restore_pending row (closed, awaiting History restore) is also a deliberate recreate.
+        row.restore_pending = true;
+        assert_eq!(missing_refusal(Some(&row), false), None);
+    }
+
+    #[test]
+    fn retry_and_force_reconnect_refuse_missing_rows() {
+        let root = std::env::temp_dir().join(format!("buoy-retry-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = SessionStore::new(root.join("sessions.json"));
+        let mut row: SessionMeta = serde_json::from_value(json!({
+            "id":"a", "host":"", "session":"s", "transport":"local"})).unwrap();
+        store.save(&[row.clone()]);
+        assert_eq!(reconnect_refusal(&store, "a"), None);
+        assert_eq!(reconnect_refusal(&store, "unknown"), None);
+        row.missing = true;
+        store.save(&[row]);
+        assert!(reconnect_refusal(&store, "a").unwrap().contains("no longer exists"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
@@ -1569,7 +1600,7 @@ mod tests {
         };
         let meta: SessionMeta = serde_json::from_value(json!({
             "id": "missing", "host": "", "session": "dt-missing", "transport": "local",
-            "mode": "control", "tmuxPath": probe.tmux_path,
+            "mode": "control", "tmuxPath": probe.tmux_path, "missing": true,
             "socketName": format!("buoy-remove-session-{}", std::process::id()),
             "recoveryTabs": [{ "window": "@0", "title": "shell", "cwd": "/tmp", "lastCommand": "pwd" }],
         })).unwrap();
@@ -1577,6 +1608,7 @@ mod tests {
         session_close_inner(&state, "missing".into(), vec![]).unwrap();
         let archived = state.store.load().remove(0);
         assert!(archived.archived && archived.restore_pending);
+        assert!(!archived.missing, "an archived row waiting for restore must not stay missing");
         assert_eq!(archived.recovery_tabs[0].cwd, "/tmp");
         assert!(state.sessions.lock().unwrap().is_empty());
 

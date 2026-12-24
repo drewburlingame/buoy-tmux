@@ -53,12 +53,22 @@ export function alreadyImported(
 
 export interface SyncTotals {
   added: number; renamed: number; missing: number; restored: number; orphaned: number; failed: number;
+  /** Some server's Maestri listing was incomplete, so its "not in Maestri" marks were skipped. */
+  maestriIncomplete: boolean;
 }
-export const emptyTotals = (): SyncTotals => ({ added: 0, renamed: 0, missing: 0, restored: 0, orphaned: 0, failed: 0 });
+export const emptyTotals = (): SyncTotals => (
+  { added: 0, renamed: 0, missing: 0, restored: 0, orphaned: 0, failed: 0, maestriIncomplete: false });
 
 export function summarizeSync(t: SyncTotals): string {
   return `Servers: ${t.added} added, ${t.renamed} renamed/moved, ${t.missing} missing, ${t.restored} back, ${t.orphaned} not in Maestri`
-    + (t.failed ? `, ${t.failed} failed` : '');
+    + (t.failed ? `, ${t.failed} failed` : '')
+    + (t.maestriIncomplete ? '; Maestri list incomplete, not-in-Maestri marks skipped' : '');
+}
+
+/** A row the sync marked missing must not be attached, unless it is waiting for a deliberate
+ *  restore (closed, then resumed from History): that recreate is exactly what it is for. */
+export function blocksAttach(meta: Pick<SessionMeta, 'missing' | 'restorePending'>): boolean {
+  return !!meta.missing && !meta.restorePending;
 }
 
 export interface RowRef { meta: SessionMeta; renaming?: unknown }

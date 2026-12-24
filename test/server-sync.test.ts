@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import {
   alreadyImported, applySyncReport, mirrorSyncFlags, readServers, rememberServer, serversStorageKey,
-  snapshotRows, summarizeSync, emptyTotals, type RowRef,
+  snapshotRows, summarizeSync, emptyTotals, blocksAttach, type RowRef,
 } from '../apps/desktop/ui/src/server-sync.js';
 import type { SessionMeta, SyncReport } from '../apps/desktop/ui/src/types.js';
 
@@ -93,4 +93,21 @@ test('summarizeSync words the totals and only mentions failures when there are s
   assert.equal(summarizeSync({ ...emptyTotals(), added: 2, renamed: 1, missing: 3, restored: 4, orphaned: 5 }),
     'Servers: 2 added, 1 renamed/moved, 3 missing, 4 back, 5 not in Maestri');
   assert.ok(summarizeSync({ ...emptyTotals(), failed: 1 }).endsWith(', 1 failed'));
+});
+
+test('summarizeSync says when the Maestri listing was incomplete', () => {
+  const plain = summarizeSync(emptyTotals());
+  assert.ok(!plain.includes('incomplete'));
+  assert.equal(summarizeSync({ ...emptyTotals(), maestriIncomplete: true }),
+    plain + '; Maestri list incomplete, not-in-Maestri marks skipped');
+  assert.ok(summarizeSync({ ...emptyTotals(), failed: 1, maestriIncomplete: true })
+    .endsWith(', 1 failed; Maestri list incomplete, not-in-Maestri marks skipped'));
+});
+
+test('a missing row blocks attach unless it is waiting for a restore', () => {
+  assert.equal(blocksAttach({}), false);
+  assert.equal(blocksAttach({ missing: true }), true);
+  assert.equal(blocksAttach({ missing: true, restorePending: false }), true);
+  assert.equal(blocksAttach({ missing: true, restorePending: true }), false);
+  assert.equal(blocksAttach({ restorePending: true }), false);
 });

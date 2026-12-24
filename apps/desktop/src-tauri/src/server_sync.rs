@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager};
 use crate::{
     maestri_refresh::TitlePatch,
     session_store::SessionMeta,
-    tmux_discovery::{self, DiscoveredSession},
+    tmux_discovery::{self, DiscoveredSession, SocketListing},
     transport::Transport,
     validation,
 };
@@ -68,7 +68,8 @@ pub struct SyncReport {
 }
 
 fn in_scope(row: &SessionMeta, transport: &str, host: &str) -> bool {
-    !row.archived
+    // Plain-shell rows (mode "local") live on a dtapp socket but have no tmux session to find.
+    !row.archived && row.mode != "local"
         && match transport {
             "local" => row.transport == "local" && row.host.is_empty(),
             "ssh" => row.transport == "ssh" && row.host == host,
@@ -83,6 +84,7 @@ pub fn plan_sync(
     host: &str,
     live: &[DiscoveredSession],
     labels: &MaestriLabels,
+    sockets: &SocketListing,
 ) -> SyncPlan {
     let live: BTreeMap<(&str, &str), &DiscoveredSession> = live.iter()
         .filter(|session| session.state == "active")
@@ -108,7 +110,9 @@ pub fn plan_sync(
                 MaestriStatus::Unknown => None,
             };
             change.maestri_orphan = orphan.filter(|&value| value != row.maestri_orphan);
-        } else if !row.missing {
+        } else if !row.missing && !row.restore_pending && sockets.listed(socket) {
+            // Absence only counts where the host was listed, and a row waiting for a deliberate
+            // restore is gone by design.
             change.missing = Some(true);
         }
         if change.title.is_some() || change.missing.is_some() || change.maestri_orphan.is_some() {
@@ -199,7 +203,7 @@ pub async fn sync_server(app: AppHandle, kind: String, host: String) -> Result<S
         // Any failure here must leave every row untouched: absence is only meaningful when the
         // host was actually listed.
         let (result, labels) = tmux_discovery::discover_with_labels(transport, &host)?;
-        let plan = plan_sync(&snapshot, &kind, &host, &result.sessions, &labels);
+        let plan = plan_sync(&snapshot, &kind, &host, &result.sessions, &labels, &result.sockets);
         let mut report = SyncReport {
             kind: kind.clone(), host: host.clone(), tmux_path: result.tmux_path,
             tmux_version: result.tmux_version, added: plan.added.clone(),
@@ -273,23 +277,23 @@ mod tests {
             { let mut r = ssh(row("mosh", "a", Some("default")), "me@h"); r.transport = "mosh".into(); r },
             row("local-row", "a", Some("default")),
         ];
-        let local = plan_sync(&rows, "local", "", &[], &none());
+        let local = plan_sync(&rows, "local", "", &[], &none(), &listing(&[]));
         assert_eq!(local.changes.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["local-row"]);
-        let remote = plan_sync(&rows, "ssh", "me@h", &[], &none());
+        let remote = plan_sync(&rows, "ssh", "me@h", &[], &none(), &listing(&[]));
         assert_eq!(remote.changes.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["ssh-row"]);
     }
 
     #[test]
     fn vanished_marked_missing_and_restored_never_removed() {
         let mut gone = row("a", "a", Some("default"));
-        let plan = plan_sync(&[gone.clone()], "local", "", &[], &none());
+        let plan = plan_sync(&[gone.clone()], "local", "", &[], &none(), &listing(&[]));
         assert_eq!(plan.changes, vec![RowChange {
             id: "a".into(), title: None, missing: Some(true), maestri_orphan: None }]);
         gone.missing = true;
-        let again = plan_sync(&[gone.clone()], "local", "", &[], &none());
+        let again = plan_sync(&[gone.clone()], "local", "", &[], &none(), &listing(&[]));
         assert!(again.changes.is_empty());
         assert_eq!(again.unchanged, 1);
-        let back = plan_sync(&[gone], "local", "", &[live("default", "a")], &none());
+        let back = plan_sync(&[gone], "local", "", &[live("default", "a")], &none(), &listing(&[]));
         assert_eq!(back.changes[0].missing, Some(false));
         assert!(back.added.is_empty());
     }
@@ -300,13 +304,13 @@ mod tests {
         let mut with_title = live("default", "named");
         with_title.title = Some("Registry".into());
         let sessions = [live("default", &m(ID)), with_title, live("dtapp1", "raw")];
-        let plan = plan_sync(&[], "local", "", &sessions, &l);
+        let plan = plan_sync(&[], "local", "", &sessions, &l, &listing(&[]));
         let by_name = |name: &str| plan.added.iter().find(|a| a.name == name).unwrap();
         assert_eq!(by_name(&m(ID)).title, "Demo / Ground / orch");
         assert_eq!(by_name("named").title, "Registry");
         assert_eq!(by_name("raw").title, "raw");
         assert!(plan.added.iter().all(|a| !a.maestri_orphan));
-        let orphan = plan_sync(&[], "local", "", &[live("default", &m(ID2))], &l);
+        let orphan = plan_sync(&[], "local", "", &[live("default", &m(ID2))], &l, &listing(&[]));
         assert!(orphan.added[0].maestri_orphan);
     }
 
@@ -314,9 +318,79 @@ mod tests {
     fn closed_discovery_rows_are_not_live() {
         let mut closed = live("default", "a");
         closed.state = "closed";
-        let plan = plan_sync(&[row("a", "a", Some("default"))], "local", "", &[closed.clone()], &none());
+        let plan = plan_sync(&[row("a", "a", Some("default"))], "local", "", &[closed.clone()], &none(), &listing(&[]));
         assert_eq!(plan.changes[0].missing, Some(true));
-        assert!(plan_sync(&[], "local", "", &[closed], &none()).added.is_empty());
+        assert!(plan_sync(&[], "local", "", &[closed], &none(), &listing(&[])).added.is_empty());
+    }
+
+    fn local_plain(id: &str, session: &str, socket: &str) -> SessionMeta {
+        let mut r = row(id, session, Some(socket));
+        r.mode = "local".into();
+        r
+    }
+    fn listing(failed: &[&str]) -> SocketListing {
+        SocketListing { dir_ok: true, failed: failed.iter().map(|s| s.to_string()).collect() }
+    }
+
+    #[test]
+    fn plain_shell_rows_have_no_tmux_session_and_are_left_alone() {
+        let plain = local_plain("p", "dt-plain", "dtapp3-7");
+        let plan = plan_sync(&[plain.clone()], "local", "", &[], &none(), &listing(&[]));
+        assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+        // A tmux-backed row on the same socket is still planned.
+        let tmux = row("t", "dt-tmux", Some("dtapp3-7"));
+        let plan = plan_sync(&[plain, tmux], "local", "", &[], &none(), &listing(&[]));
+        assert_eq!(plan.changes.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["t"]);
+    }
+
+    #[test]
+    fn only_a_socket_that_listed_ok_can_mark_rows_missing() {
+        let rows = [row("bad", "a", Some("dtapp1")), row("good", "b", Some("dtcc1")),
+                    row("def", "c", Some("default"))];
+        let plan = plan_sync(&rows, "local", "", &[], &none(), &listing(&["dtapp1"]));
+        let ids: Vec<_> = plan.changes.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["good", "def"]);
+        assert_eq!(plan.unchanged, 1);
+        // A failed socket still lets live sessions on it be seen as present and restore a row.
+        let mut was_missing = row("bad", "a", Some("dtapp1"));
+        was_missing.missing = true;
+        let back = plan_sync(&[was_missing], "local", "", &[live("dtapp1", "a")], &none(), &listing(&["dtapp1"]));
+        assert_eq!(back.changes[0].missing, Some(false));
+    }
+
+    #[test]
+    fn no_readable_socket_dir_marks_nothing_missing() {
+        let rows = [row("a", "a", Some("default")), row("b", "b", Some("dtcc1"))];
+        let absent = SocketListing { dir_ok: false, ..SocketListing::default() };
+        let plan = plan_sync(&rows, "local", "", &[], &none(), &absent);
+        assert!(plan.changes.is_empty());
+        assert_eq!(plan.unchanged, 2);
+    }
+
+    #[test]
+    fn restore_pending_rows_are_never_marked_missing() {
+        let mut pending = row("a", "a", Some("default"));
+        pending.restore_pending = true;
+        let plan = plan_sync(&[pending.clone()], "local", "", &[], &none(), &listing(&[]));
+        assert!(plan.changes.is_empty());
+        assert_eq!(plan.unchanged, 1);
+        // Once live again it is a normal row.
+        pending.missing = true;
+        let back = plan_sync(&[pending], "local", "", &[live("default", "a")], &none(), &listing(&[]));
+        assert_eq!(back.changes[0].missing, Some(false));
+    }
+
+    #[test]
+    fn present_labels_apply_even_when_the_listing_is_not_authoritative() {
+        let mut saved = row("a", &m(ID), Some("default"));
+        saved.title = Some("old".into());
+        let truncated = labels(&[(ID, "Ground", "orch")], false, &[]);
+        let plan = plan_sync(&[saved], "local", "", &[live("default", &m(ID))], &truncated, &listing(&[]));
+        assert_eq!(plan.changes[0].title.as_deref(), Some("Demo / Ground / orch"));
+        // But "not in Maestri" still needs an authoritative listing.
+        let other = row("b", &m(ID2), Some("default"));
+        let plan = plan_sync(&[other], "local", "", &[live("default", &m(ID2))], &truncated, &listing(&[]));
+        assert!(plan.changes.is_empty());
     }
 
     #[test]
@@ -324,13 +398,13 @@ mod tests {
         let mut saved = row("a", &m(ID), Some("default"));
         saved.title = Some("Demo / Old / orch".into());
         let renamed = plan_sync(&[saved.clone()], "local", "",
-            &[live("default", &m(ID))], &labels(&[(ID, "Old", "orch2")], true, &[]));
+            &[live("default", &m(ID))], &labels(&[(ID, "Old", "orch2")], true, &[]), &listing(&[]));
         assert_eq!(renamed.changes[0].title.as_deref(), Some("Demo / Old / orch2"));
         let moved = plan_sync(&[saved.clone()], "local", "",
-            &[live("default", &m(ID))], &labels(&[(ID, "New", "orch")], true, &[]));
+            &[live("default", &m(ID))], &labels(&[(ID, "New", "orch")], true, &[]), &listing(&[]));
         assert_eq!(moved.changes[0].title.as_deref(), Some("Demo / New / orch"));
         let same = plan_sync(&[saved], "local", "",
-            &[live("default", &m(ID))], &labels(&[(ID, "Old", "orch")], true, &[]));
+            &[live("default", &m(ID))], &labels(&[(ID, "Old", "orch")], true, &[]), &listing(&[]));
         assert!(same.changes.is_empty());
     }
 
@@ -339,38 +413,38 @@ mod tests {
         let saved = row("a", &m(ID2), Some("default"));
         let sessions = [live("default", &m(ID2))];
         let complete = labels(&[(ID, "Ground", "orch")], true, &[]);
-        let plan = plan_sync(&[saved.clone()], "local", "", &sessions, &complete);
+        let plan = plan_sync(&[saved.clone()], "local", "", &sessions, &complete, &listing(&[]));
         assert_eq!(plan.changes[0].maestri_orphan, Some(true));
         let truncated = labels(&[(ID, "Ground", "orch")], false, &[]);
         let ambiguous = labels(&[(ID, "Ground", "orch")], true, &[ID2]);
         for unknown in [none(), truncated, ambiguous] {
-            let plan = plan_sync(&[saved.clone()], "local", "", &sessions, &unknown);
+            let plan = plan_sync(&[saved.clone()], "local", "", &sessions, &unknown, &listing(&[]));
             assert!(plan.changes.is_empty(), "unknown must change nothing");
         }
         // A flagged row whose terminal came back is cleared; non-Maestri rows are never flagged.
         let mut flagged = saved;
         flagged.maestri_orphan = true;
         let back = plan_sync(&[flagged], "local", "", &sessions,
-            &labels(&[(ID2, "Ground", "orch")], true, &[]));
+            &labels(&[(ID2, "Ground", "orch")], true, &[]), &listing(&[]));
         assert_eq!(back.changes[0].maestri_orphan, Some(false));
         let plain = plan_sync(&[row("p", "plain", Some("default"))], "local", "",
-            &[live("default", "plain")], &complete);
+            &[live("default", "plain")], &complete, &listing(&[]));
         assert!(plain.changes.is_empty());
     }
 
     #[test]
     fn duplicate_rows_are_each_planned_and_not_added() {
         let rows = [row("a", "s", Some("default")), row("b", "s", Some("default"))];
-        let plan = plan_sync(&rows, "local", "", &[live("default", "s")], &none());
+        let plan = plan_sync(&rows, "local", "", &[live("default", "s")], &none(), &listing(&[]));
         assert!(plan.added.is_empty());
-        let plan = plan_sync(&rows, "local", "", &[], &none());
+        let plan = plan_sync(&rows, "local", "", &[], &none(), &listing(&[]));
         assert_eq!(plan.changes.len(), 2);
     }
 
     #[test]
     fn apply_skips_rows_changed_since_the_snapshot_and_reports_the_rest() {
         let snapshot = vec![row("a", "a", Some("default")), row("b", "b", Some("default"))];
-        let plan = plan_sync(&snapshot, "local", "", &[], &none());
+        let plan = plan_sync(&snapshot, "local", "", &[], &none(), &listing(&[]));
         let mut current = snapshot.clone();
         current[1].title = Some("renamed meanwhile".into());
         let mut report = SyncReport::default();
@@ -389,7 +463,7 @@ mod tests {
         let store = crate::session_store::SessionStore::new(root.join("sessions.json"));
         store.save(&[row("a", "a", Some("default"))]);
         let snapshot = store.load();
-        let plan = plan_sync(&snapshot, "local", "", &[], &none());
+        let plan = plan_sync(&snapshot, "local", "", &[], &none(), &listing(&[]));
         let mut report = SyncReport::default();
         store.try_update(|current| apply_plan(current, &snapshot, &plan, &mut report)).unwrap();
         let loaded = store.load();
